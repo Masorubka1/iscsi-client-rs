@@ -107,7 +107,7 @@ type TurStepOut = Result<Transition<TurStates>>;
 
 impl StateMachine<TurCtx<'_>, TurStepOut> for Idle {
     async fn step(&self, ctx: &mut TurCtx<'_>, io: &mut Exchange) -> TurStepOut {
-        ctx.cbd = scsi_cdb::TestUnitReady::new().build();
+        ctx.cbd = crate::scsi_cdb::TestUnitReady::new().build();
 
         let submission = ctx.conn.begin_command(&ctx.cmd_sn).await;
         let cmd_sn = submission.cmd_sn;

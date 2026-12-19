@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use scsi_cdb::responses::inquiry::*;
+use iscsi_client_rs::scsi_cdb::responses::inquiry::*;
 
 
 #[test]

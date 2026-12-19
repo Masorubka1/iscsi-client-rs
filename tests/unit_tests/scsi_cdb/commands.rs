@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use scsi_cdb::*;
+use iscsi_client_rs::scsi_cdb::*;
 
 #[test]
 fn ten_byte_commands_mask_flags_and_pad_the_tail() {
