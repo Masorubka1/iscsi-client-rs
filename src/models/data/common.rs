@@ -97,7 +97,7 @@ bitflags::bitflags! {
     /// Contains control flags for Data-In PDUs that carry SCSI read data
     /// from target to initiator, including status and residual information.
     pub struct DataInFlags: u8 {
-        /// Final bit (F) - indicates this is the last Data-In PDU for the command
+        /// Final bit (F) - indicates this is the last Data-In PDU for this sequence
         const FINAL = 1 << 7;
         /// Acknowledge bit (A) - requests DataACK SNACK for error recovery (ERL>0)
         const A = 1 << 6;

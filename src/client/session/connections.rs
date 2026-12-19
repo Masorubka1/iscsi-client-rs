@@ -23,6 +23,10 @@ impl Session {
         cid: Cid,
         conn: Arc<ClientConnection>,
     ) -> Result<()> {
+        ensure!(
+            self.erl1 == conn.erl1(),
+            "ErrorRecoveryLevel differs within session"
+        );
         let response = LoginCtx::login(&conn, self.isid, cid, self.tsih, &self.cancel)
             .await
             .context("login failed")?;
@@ -84,14 +88,20 @@ impl Session {
         conn: Arc<ClientConnection>,
         stat_sn: u32,
     ) -> Result<()> {
+        ensure!(
+            self.erl1 == conn.erl1(),
+            "ErrorRecoveryLevel differs within session"
+        );
         match self.conns.entry(cid) {
             Entry::Occupied(_) => bail!("CID={cid} already exists in TSIH={}", self.tsih),
             Entry::Vacant(entry) => {
+                let exp_stat_sn = Arc::new(AtomicU32::new(stat_sn.wrapping_add(1)));
+                conn.track_status(&exp_stat_sn);
                 conn.bind_session(Arc::downgrade(self), cid);
                 entry.insert(Arc::new(Connection {
                     cid,
                     conn,
-                    exp_stat_sn: Arc::new(AtomicU32::new(stat_sn.wrapping_add(1))),
+                    exp_stat_sn,
                 }));
             },
         }

@@ -167,6 +167,33 @@ See [the LIO test configuration](tests/configs/lio/mutual.yaml) for a full
 example. Existing one-way CHAP configurations continue to use `AuthMethod: CHAP`
 with `username` and `secret` directly under `auth`.
 
+## Error recovery
+
+Set `login.recovery.ErrorRecoveryLevel` to `1` for ordered normal sessions.
+The leading login must explicitly confirm level 1. Additional connections
+inherit the session level and track their own StatSN. Discovery uses level 0.
+See the [LIO configuration with CRC32C](tests/configs/lio/erl1.yaml).
+
+* READ requests missing or corrupt Data-In PDUs by DataSN. DataACK waits for
+  contiguous data. If buffering exceeds `ResponseQueueCapacity`, R-Data
+  recovery keeps the last acknowledged prefix and checks the new SNACK tag.
+* WRITE requests missing R2Ts by R2TSN. A recovery R2T can request bytes
+  already sent. A digest rejection of immediate data retries the same command
+  with its original ITT and CmdSN.
+* Status SNACK requests missing or damaged numbered responses. ExpStatSN
+  advances only across completed responses. A stalled pool exchange sends
+  a NOP-Out probe after half of `TimeoutConnection` to expose a lost status.
+
+Both ordering keys must be `Yes`. Digest recovery requires CRC32C. Repeated
+digest failures are limited to three retries. Invalid header digests,
+unrecoverable sequence errors and exhausted retries stop the connection.
+The caller must establish a new session after transport failure. In-flight
+commands are never automatically replayed on another connection at level 1.
+
+Run the local TCP fault tests with `cargo test --test unit test_erl1` and
+`cargo test --test integration recovery::`. The LIO ERL1 job also forwards a READ through a
+loopback proxy that corrupts one data segment and checks the retransmission.
+
 ## Concurrency
 
 Parallel I/O is just parallel `execute_with_ctx` calls. The pool wires sequence numbers and per-request routing.
@@ -237,6 +264,7 @@ Done:
 * SendTargets discovery
 * REPORT LUNS, INQUIRY VPD, MODE SENSE
 * MC/S and basic connection recovery
+* ERL1 for ordered sessions, including Data/R2T, Status, DataACK and R-Data SNACKs
 * Mutual CHAP
 * LOGICAL UNIT RESET and coordinated task cleanup across connections
 * Explicit ABORT TASK for pending READ, WRITE and TEST UNIT READY commands
@@ -244,7 +272,7 @@ Done:
 
 Next:
 
-* ERL1/ERL2 and SNACKs
+* ERL2 connection recovery and task reassignment
 * TLS/TCP when target supports it
 * Fuzzing and benchmarks
 

@@ -148,11 +148,6 @@ impl BasicHeaderSegment for LogoutResponse {
     }
 
     #[inline]
-    fn get_header_diggest(&self, _: bool) -> usize {
-        0
-    }
-
-    #[inline]
     fn get_data_diggest(&self, _: bool) -> usize {
         0
     }

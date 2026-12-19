@@ -92,8 +92,10 @@ impl<'a> NopCtx<'a> {
             .as_ref()
             .context("missing NOP-In")?
             .header_view()?;
-        self.exp_stat_sn
-            .store(header.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+        if !self.conn.erl1() || header.initiator_task_tag.get() != Itt::RESERVED {
+            self.conn
+                .complete_status(&self.exp_stat_sn, header.stat_sn.get());
+        }
         Ok(header)
     }
 
@@ -108,7 +110,7 @@ impl<'a> NopCtx<'a> {
         let header = response.header_view()?;
         Ok(Self {
             conn,
-            lun: Lun::ZERO,
+            lun: header.lun.get().into(),
             itt: Itt::new(0)?,
             cmd_sn: cmd_sn.load(Ordering::SeqCst),
             exp_stat_sn,
@@ -170,6 +172,7 @@ impl StateMachine<NopCtx<'_>, NopStepOut> for Wait {
                 .await
                 .context("expected NOP-In")?,
         );
+        ctx.validate_last_response_header()?;
         Ok(Transition::Done)
     }
 }
@@ -181,7 +184,7 @@ impl StateMachine<NopCtx<'_>, NopStepOut> for Reply {
         // ITT for response NOP-In = 0xFFFF_FFFF (RESERVED)
         let hdr = NopOutRequestBuilder::new()
             .immediate()
-            .lun(0_u64)
+            .lun(ctx.lun)
             .initiator_task_tag(Itt::RESERVED)
             .target_task_tag(ctx.ttt)
             .cmd_sn(ctx.cmd_sn)
@@ -214,6 +217,7 @@ impl<'s> StateMachineCtx<NopCtx<'s>, PduResponse<NopInResponse>> for NopCtx<'s> 
         _cancel: &CancellationToken,
     ) -> Result<PduResponse<NopInResponse>> {
         debug!("Loop Nop");
+        self.conn.track_status(&self.exp_stat_sn);
         let initial = self.state.take().context("state must be set NopCtx")?;
         run(self, initial).await?;
         self.last_response.take().context("no last response in ctx")

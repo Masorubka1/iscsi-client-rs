@@ -5,7 +5,7 @@
 // Copyright (C) 2012-2025 Andrei Maltsev
 
 use crate::{
-    cfg::config::{login_keys_operational, login_keys_security},
+    cfg::config::{login_keys_security, operational_keys},
     client::Exchange,
     models::{
         identifiers::Itt,
@@ -34,11 +34,11 @@ impl StateMachine<LoginCtx<'_>, LoginStepOut> for PlainStart {
             .initiator_task_tag(Itt::default())
             .connection_id(ctx.cid);
         let mut keys = login_keys_security(&ctx.conn.cfg);
-        keys.extend_from_slice(&login_keys_operational(&ctx.conn.cfg));
+        keys.extend_from_slice(&operational_keys(&ctx.conn.cfg, ctx.tsih.is_none()));
         let rsp = login_request(ctx, io, header, &keys).await?;
         let transition = match rsp.header_view()?.flags.nsg() {
             Some(Stage::FullFeature) => {
-                verify_operational_negotiation(&ctx.conn.cfg, &rsp)?;
+                verify_operational_negotiation(&ctx.conn.cfg, ctx.tsih.is_none(), &rsp)?;
                 Transition::Done
             },
             Some(Stage::Operational) => {

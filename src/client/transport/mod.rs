@@ -6,7 +6,10 @@
 pub mod codec;
 mod timeout;
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
@@ -69,6 +72,7 @@ pub(super) struct Transport {
     timeout: Duration,
     header_digest: bool,
     data_digest: bool,
+    erl1: bool,
     cancel: CancellationToken,
 }
 
@@ -88,6 +92,7 @@ impl Transport {
             writer: Mutex::new(writer),
             timeout: cfg.runtime.timeout_connection,
             header_digest: cfg.login.integrity.header_digest == Digest::CRC32C,
+            erl1: cfg.login.recovery.error_recovery_level == 1,
             data_digest: cfg.login.integrity.data_digest == Digest::CRC32C,
             cancel,
         })
@@ -103,6 +108,24 @@ impl Transport {
         self.read_exact(&mut reader, &mut scratch[..HEADER_LEN], "read header")
             .await?;
 
+        // Validate the header before trusting its ITT or DataSegmentLength.
+        // Without markers a corrupt header cannot be resynchronized safely.
+        let mut prefix = HEADER_LEN;
+        if self.erl1 && self.header_digest && scratch[0] & 0x3f != 0x23 {
+            let end = HEADER_LEN + 4 * usize::from(scratch[4]);
+            prefix = end + 4;
+            scratch.resize(prefix, 0);
+            self.read_exact(
+                &mut reader,
+                &mut scratch[HEADER_LEN..],
+                "read header digest",
+            )
+            .await?;
+            anyhow::ensure!(
+                crc32c::crc32c(&scratch[..end]).to_le_bytes() == scratch[end..],
+                "HeaderDigest mismatch"
+            );
+        }
         let header = Pdu::from_bhs_bytes(&mut scratch[..HEADER_LEN])?;
         debug!("RECV BHS: {header:?}");
         let itt = header.get_initiator_task_tag();
@@ -118,8 +141,8 @@ impl Transport {
             + header.get_header_diggest(self.header_digest)
             + data_digest_length;
         scratch.resize(total_length, 0);
-        if total_length > HEADER_LEN {
-            self.read_exact(&mut reader, &mut scratch[HEADER_LEN..], "read payload")
+        if total_length > prefix {
+            self.read_exact(&mut reader, &mut scratch[prefix..], "read payload")
                 .await?;
         }
 
@@ -140,11 +163,42 @@ impl Transport {
     /// cannot interleave on the wire.
     pub(super) async fn write_pdu(
         &self,
-        header: &[u8; HEADER_LEN],
-        data: &[u8],
+        mut header: [u8; HEADER_LEN],
+        mut data: &[u8],
+        ack: Option<&AtomicU32>,
     ) -> Result<()> {
         let mut writer = self.writer.lock().await;
-        self.write_all(&mut writer, header, "write header").await?;
+        // The task may have queued before another exchange advanced ExpStatSN.
+        // Refresh it under the socket lock without copying the data segment.
+        let mut digest = None;
+        if let Some(ack) = ack {
+            let current = ack.load(Ordering::SeqCst).to_be_bytes();
+            if header[28..32] != current {
+                header[28..32].copy_from_slice(&current);
+                if self.header_digest {
+                    let ahs = usize::from(header[4]) * 4;
+                    anyhow::ensure!(
+                        data.len() >= ahs + 4,
+                        "missing outgoing HeaderDigest"
+                    );
+                    digest = Some((
+                        ahs,
+                        crc32c::crc32c_append(crc32c::crc32c(&header), &data[..ahs])
+                            .to_le_bytes(),
+                    ));
+                }
+            }
+        }
+        self.write_all(&mut writer, &header, "write header").await?;
+        if let Some((ahs, crc)) = digest {
+            if ahs > 0 {
+                self.write_all(&mut writer, &data[..ahs], "write AHS")
+                    .await?;
+            }
+            self.write_all(&mut writer, &crc, "write header digest")
+                .await?;
+            data = &data[ahs + 4..];
+        }
         if !data.is_empty() {
             self.write_all(&mut writer, data, "write data").await?;
         }

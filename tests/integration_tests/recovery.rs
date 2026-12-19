@@ -124,9 +124,10 @@ async fn write_login_response(
     write_frame(stream, &header, &payload).await
 }
 
-async fn write_nop_in(
+async fn write_numbered_nop_in(
     stream: &mut TcpStream,
     request_header: [u8; HEADER_LEN],
+    stat_sn: u32,
 ) -> Result<()> {
     let mut request_header = request_header;
     let request = NopOutRequest::from_bhs_bytes(&mut request_header)?;
@@ -142,7 +143,7 @@ async fn write_nop_in(
         .initiator_task_tag
         .set(request.initiator_task_tag.get());
     response.target_task_tag.set(NopOutRequest::DEFAULT_TAG);
-    response.stat_sn.set(1);
+    response.stat_sn.set(stat_sn);
     response
         .exp_cmd_sn
         .set(request.cmd_sn.get().wrapping_add(1));
@@ -170,7 +171,7 @@ async fn serve_recovery_target(listener: TcpListener, cfg: Config) -> Result<()>
     let (login2, _) = read_frame(&mut second).await?;
     write_login_response(&mut second, &cfg, login2, TEST_TSIH).await?;
     let (nop2, _) = read_frame(&mut second).await?;
-    write_nop_in(&mut second, nop2).await?;
+    write_numbered_nop_in(&mut second, nop2, 1).await?;
     sleep(Duration::from_millis(100)).await;
     stalled.await??;
     Ok(())
@@ -233,5 +234,106 @@ async fn poisoned_connection_is_recreated_after_timeout() -> Result<()> {
     );
 
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn erl1_transport_failure_retires_session_without_replay() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cfg = load_plain_cfg(listener.local_addr()?.to_string())?;
+    cfg.login.recovery.error_recovery_level = 1;
+    let pool = Pool::new(&cfg);
+    let conn = ClientConnection::connect(cfg.clone(), CancellationToken::new()).await?;
+    let server = async {
+        let (mut socket, _) = listener.accept().await?;
+        let (login, _) = read_frame(&mut socket).await?;
+        write_login_response(&mut socket, &cfg, login, TEST_TSIH).await?;
+        read_frame(&mut socket).await?;
+        drop(socket);
+        Ok::<_, anyhow::Error>(())
+    };
+    let client = async {
+        let tsih = pool
+            .login_and_insert(
+                Arc::from(cfg.login.identity.target_name.as_str()),
+                test_isid(),
+                Cid::ZERO,
+                conn.clone(),
+            )
+            .await?;
+        let result = pool
+            .execute_with_ctx(tsih, Cid::ZERO, |env| {
+                NopCtx::from_execute_env(env, Lun::ZERO, NopOutRequest::DEFAULT_TAG)
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(conn.is_poisoned());
+        assert!(pool.sessions.is_empty());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn erl1_missing_final_status_is_recovered_without_reissuing_command() -> Result<()>
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cfg = load_plain_cfg(listener.local_addr()?.to_string())?;
+    cfg.login.recovery.error_recovery_level = 1;
+    cfg.runtime.timeout_connection = Duration::from_secs(1);
+    let pool = Pool::new(&cfg);
+    let conn = ClientConnection::connect(cfg.clone(), CancellationToken::new()).await?;
+    let client = async {
+        let tsih = pool
+            .login_and_insert(
+                Arc::from(cfg.login.identity.target_name.clone()),
+                test_isid(),
+                Cid::ZERO,
+                conn.clone(),
+            )
+            .await?;
+        for _ in 0..2 {
+            pool.execute_with_ctx(tsih, Cid::ZERO, |env| {
+                NopCtx::from_execute_env(env, Lun::new(0), NopOutRequest::DEFAULT_TAG)
+            })
+            .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let server = async {
+        let (mut socket, _) = listener.accept().await?;
+        let (login, _) = read_frame(&mut socket).await?;
+        write_login_response(&mut socket, &cfg, login, TEST_TSIH).await?;
+        let (lost, _) = read_frame(&mut socket).await?;
+        let (probe, _) = read_frame(&mut socket).await?;
+        assert_eq!(probe[0], 0x40);
+        assert_ne!(&lost[16..20], &probe[16..20]);
+        write_numbered_nop_in(&mut socket, probe, 2).await?;
+        let (snack, _) = read_frame(&mut socket).await?;
+        assert_eq!(&snack[..2], &[0x10, 0x81]);
+        assert_eq!(&snack[40..48], &[0, 0, 0, 1, 0, 0, 0, 1]);
+        write_numbered_nop_in(&mut socket, lost, 1).await?;
+        let (next, _) = read_frame(&mut socket).await?;
+        assert_eq!(&next[28..32], &3u32.to_be_bytes());
+        write_numbered_nop_in(&mut socket, next, 3).await?;
+        Ok::<_, anyhow::Error>(socket)
+    };
+    let (_, _socket) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::try_join!(client, server)
+    })
+    .await??;
+    assert!(!conn.is_poisoned());
+    conn.kill_now();
     Ok(())
 }

@@ -9,6 +9,7 @@ mod integration_tests {
 
     pub mod check_tur;
     pub mod concurrent_io;
+    pub mod erl1;
     pub mod io_boundaries;
     pub mod login_chap_ok;
     pub mod login_negative;

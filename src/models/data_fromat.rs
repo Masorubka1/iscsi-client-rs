@@ -19,6 +19,11 @@ use crate::{
     },
 };
 
+/// Only the data segment failed verification. The header has already passed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}: DataDigest mismatch")]
+pub(crate) struct DataDigestMismatch(&'static str);
+
 /// A marker trait for types that can be used with zerocopy and are suitable for
 /// iSCSI PDUs.
 pub trait ZeroCopyType: KnownLayout + Immutable + IntoBytes + ZFromBytes {}
@@ -356,7 +361,7 @@ impl<T> PDUWithData<T, BytesMut> {
             let data = self.data()?;
             let want = compute_data_digest(data);
             if !data.is_empty() && self.data_digest.map(|x| x.get()) != Some(want) {
-                bail!("{tn}: DataDigest mismatch");
+                return Err(DataDigestMismatch(tn).into());
             }
         }
 
@@ -480,9 +485,9 @@ where T: BasicHeaderSegment + FromBytes + ZeroCopyType
         }
         if dd_len != 0 {
             let data = self.data()?;
-            let want = compute_data_digest(data);
+            let want = crc32c_append(0, &buf[off - data_len - data_pad..off]);
             if !data.is_empty() && self.data_digest.map(|x| x.get()) != Some(want) {
-                bail!("{tn}: DataDigest mismatch");
+                return Err(DataDigestMismatch(tn).into());
             }
         }
         Ok(())

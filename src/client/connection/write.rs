@@ -42,10 +42,12 @@ impl ClientConnection {
         debug!("Size_header: {} Size_data: {}", header.len(), data.len());
 
         self.transport
-            .write_pdu(&header, &data)
+            .write_pdu(header, &data, self.recovery.get().map(|w| w.ack.as_ref()))
             .await
             .map_err(|error| {
-                if is_timeout_error(&error) {
+                if self.erl1() {
+                    self.poison(format!("failed to send PDU: {error}"));
+                } else if is_timeout_error(&error) {
                     self.poison(format!("write PDU timeout: {error}"));
                 }
                 error
