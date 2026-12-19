@@ -247,19 +247,44 @@ RUSTFLAGS="--cfg iscsi_loom" CARGO_TARGET_DIR=target/loom \
   cargo test --locked --release --test loom
 ```
 
-The custom cfg instruments this crate without enabling dependency-internal Loom
-configurations. These models exercise the production ITT generator and connection
-poison marker: concurrent allocation, reserved-tag wraparound, concurrent reads,
-and the single first poison caller. They do not model Tokio cancellation, TCP,
-DashMap, or response queues; those remain covered by unit and integration tests.
-Do not run ordinary test targets with `iscsi_loom`: instrumented atomics require
-execution inside `loom::model`.
+The models exercise ITT allocation, connection poisoning, ordered CmdSN
+submission, abort after ITT reuse, StatSN wraparound, duplicate status and
+shared recovery probes. Loom replaces the locks and atomics in these models.
+TCP, Tokio scheduling and DashMap are covered separately by integration tests.
+
+### Benchmarking
+
+Run `bash ci/bench.sh` with Docker available. It builds a release binary and
+starts a private TGT container on a random loopback port. The script writes
+to a disposable 128 MiB disk and removes the container on exit.
+
+The suite warms up each case and measures sequential WRITE and READ at
+4, 64 and 256 KiB with 1, 8 and 32 requests in flight on one connection.
+Each worker submits its next request after completion. Throughput includes
+pattern generation and read verification. Per-request latency ends before
+verification. CI retains `target/iscsi-bench.csv` for 30 days with IOPS,
+MiB/s and p50/p99 in microseconds. Compare runs on similar hosts.
+
+### Parser fuzzing
+
+```bash
+rustup toolchain install nightly --profile minimal --component rust-src
+cargo install cargo-fuzz --version 0.13.2 --locked
+python3 fuzz/seeds.py
+cargo +nightly fuzz run pdu -- -runs=25000 -max_len=4096
+cargo +nightly fuzz run login -- -runs=25000 -max_len=4096
+```
+
+The PDU target exercises BHS decoding, Data-In payload boundaries and sense
+data. The login target parses NUL-separated key/value pairs. Replay a crash
+with `cargo +nightly fuzz run <target> <artifact-path>`.
 
 ## Roadmap
 
 Done:
 
 * CRC32C digests
+* Vectored Data-Out, single-segment READ buffer reuse, parser fuzzing and CI benchmarks
 * Pool-first API
 * SendTargets discovery
 * REPORT LUNS, INQUIRY VPD, MODE SENSE
@@ -274,7 +299,6 @@ Next:
 
 * ERL2 connection recovery and task reassignment
 * TLS/TCP when target supports it
-* Fuzzing and benchmarks
 
 ## Contributing
 

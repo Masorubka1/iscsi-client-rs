@@ -2,7 +2,7 @@ name: Rust
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
     tags:
       - "*.*.*"
   pull_request:
@@ -21,10 +21,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: nightly-2026-06-03
-          components: rustfmt
+        run: |
+          rustup toolchain install nightly-2026-06-03 --profile minimal --component rustfmt
+          rustup default nightly-2026-06-03
 
       - &cache-cargo
         name: Cache Cargo registry
@@ -56,10 +55,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: nightly
-          components: clippy
+        run: |
+          rustup toolchain install nightly --profile minimal --component clippy
+          rustup default nightly
 
       - *cache-cargo
       - *fetch-cargo
@@ -85,9 +83,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: nightly
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup default nightly
 
       - *cache-cargo
       - *fetch-cargo
@@ -107,9 +105,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - *cache-cargo
       - *fetch-cargo
@@ -120,6 +118,47 @@ jobs:
           CARGO_TARGET_DIR: target/loom
         run: cargo test --locked --offline --release --test loom
 
+  benchmark:
+    name: TGT I/O benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - *cache-cargo
+      - *fetch-cargo
+      - name: Measure verified I/O on a disposable disk
+        run: bash ci/bench.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iscsi-bench-${{ github.sha }}
+          path: target/iscsi-bench.csv
+          if-no-files-found: error
+          retention-days: 30
+
+  fuzz:
+    name: Fuzz parsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install fuzzing tools
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          cargo install cargo-fuzz --version 0.13.2 --locked
+          cargo fetch --manifest-path fuzz/Cargo.toml --locked
+      - name: Exercise wire and login parsers
+        run: |
+          python3 fuzz/seeds.py
+          for target in pdu login; do
+            cargo +nightly fuzz run "$target" -- -runs=25000 -max_len=4096
+          done
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-reproducers
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
   build-integration:
     name: Build integration test binary
     runs-on: ubuntu-latest
@@ -128,9 +167,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - *cache-cargo
       - *fetch-cargo
@@ -362,12 +401,14 @@ jobs:
   tests:
     name: Run tests
     runs-on: ubuntu-latest
-    needs: [unit, loom, build-integration, test-tgt, test-lio, test-truenas]
+    needs: [unit, loom, fuzz, benchmark, build-integration, test-tgt, test-lio, test-truenas]
     if: always()
     steps:
       - name: Verify test jobs passed
         env:
           UNIT_RESULT: ${{ needs.unit.result }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+          BENCH_RESULT: ${{ needs.benchmark.result }}
           LOOM_RESULT: ${{ needs.loom.result }}
           BUILD_RESULT: ${{ needs.build-integration.result }}
           TGT_RESULT: ${{ needs.test-tgt.result }}
@@ -375,6 +416,8 @@ jobs:
           TRUENAS_RESULT: ${{ needs.test-truenas.result }}
         run: |
           test "$UNIT_RESULT" = "success"
+          test "$FUZZ_RESULT" = "success"
+          test "$BENCH_RESULT" = "success"
           test "$LOOM_RESULT" = "success"
           test "$BUILD_RESULT" = "success"
           test "$TGT_RESULT" = "success"
@@ -384,15 +427,15 @@ jobs:
   publish:
     name: Publish to crates.io
     runs-on: ubuntu-latest
-    needs: [rustfmt, clippy, unit, loom, test-tgt, test-lio, test-truenas]
+    needs: [lint, cargo-deny, tests]
     if: startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - name: Verify version matches tag
         run: |
@@ -406,7 +449,23 @@ jobs:
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --no-verify
+        run: |
+          # Publish the path dependency first on its initial release only.
+          CDB_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' scsi-cdb/Cargo.toml | head -1)
+          test -n "$CDB_VERSION"
+          index="$RUNNER_TEMP/scsi-cdb.index"
+          status=$(curl -sS --retry 3 -o "$index" -w '%{http_code}' \
+            https://index.crates.io/sc/si/scsi-cdb)
+          case "$status" in
+            200)
+              if jq -se --arg v "$CDB_VERSION" 'any(.[]; .vers == $v)' "$index" >/dev/null; then
+                cargo publish --locked -p iscsi-client-rs
+                exit 0
+              fi ;;
+            404) ;;
+            *) echo "Cannot check scsi-cdb version (HTTP $status)" >&2; exit 1 ;;
+          esac
+          cargo publish --workspace --locked
 
   release_notes:
     name: Generate release notes
