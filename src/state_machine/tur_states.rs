@@ -124,7 +124,7 @@ impl StateMachine<TurCtx<'_>, TurStepOut> for Idle {
         header.header.to_bhs_bytes(&mut ctx.buf)?;
         let pdu = PduRequest::<ScsiCommandRequest>::new_request(ctx.buf, &ctx.conn.cfg);
 
-        io.start(&ctx.conn, ctx.itt, pdu).await?;
+        io.start_scsi(&ctx.conn, pdu).await?;
         Ok(Transition::Next(TurStates::Wait(Wait)))
     }
 }

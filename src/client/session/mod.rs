@@ -5,6 +5,7 @@
 
 mod connections;
 mod execute;
+mod task_management;
 use std::sync::{Arc, atomic::AtomicU32};
 
 use anyhow::{Context, Result};

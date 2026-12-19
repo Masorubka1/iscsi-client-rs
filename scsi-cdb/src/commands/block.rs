@@ -71,3 +71,38 @@ impl XdWriteRead10 {
         self
     }
 }
+
+// WRITE SAME transfers one logical block regardless of the destination count.
+command!(WriteSame10, 10, 0x41, {
+    flags: u8, logical_block: U32, group: u8, transfer_blocks: U16,
+});
+command!(WriteSame16, 16, 0x93, {
+    flags: u8, logical_block: U64, transfer_blocks: U32, group: u8,
+});
+
+macro_rules! write_same {
+    ($name:ident, $address:ty, $count:ty) => {
+        impl $name {
+            /// Repeat one block over a bounded range. Reject zero to avoid an
+            /// implicit write through the end of the device.
+            pub fn new(lba: $address, blocks: $count) -> anyhow::Result<Self> {
+                anyhow::ensure!(blocks != 0, "WRITE SAME requires a nonzero block count");
+                anyhow::ensure!(
+                    lba.checked_add(<$address>::from(blocks - 1)).is_some(),
+                    "WRITE SAME range overflows the address space"
+                );
+                Ok(Self {
+                    operation_code: Self::OPCODE,
+                    flags: 0,
+                    logical_block: lba.into(),
+                    group: 0,
+                    transfer_blocks: blocks.into(),
+                    control: 0,
+                })
+            }
+        }
+    };
+}
+
+write_same!(WriteSame10, u32, u16);
+write_same!(WriteSame16, u64, u32);

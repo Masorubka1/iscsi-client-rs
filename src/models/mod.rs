@@ -27,5 +27,6 @@ pub mod parse;
 pub mod ready_2_transfer;
 /// Defines the structure for Reject PDUs.
 pub mod reject;
+pub mod task_management;
 /// Defines the structures for Text PDUs.
 pub mod text;

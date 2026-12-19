@@ -11,7 +11,7 @@ mod transport;
 
 // Preserve the original public import paths.
 pub use connection as client;
-pub use exchange::Exchange;
+pub use exchange::{Exchange, TaskAborted};
 pub use pool as pool_sessions;
 pub use transport::codec as pdu_connection;
 

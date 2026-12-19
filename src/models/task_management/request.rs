@@ -6,8 +6,7 @@
 use anyhow::{Result, bail};
 use tracing::{error, warn};
 use zerocopy::{
-    BigEndian, FromBytes as ZFromBytes, Immutable, IntoBytes, KnownLayout, U32,
-    U64,
+    BigEndian, FromBytes as ZFromBytes, Immutable, IntoBytes, KnownLayout, U32, U64,
 };
 
 use crate::{
@@ -118,11 +117,11 @@ impl TaskManagementRequestBuilder {
         referenced_cmd_sn: CmdSn,
     ) -> Self {
         let mut builder = Self::new(TaskManagementFunction::AbortTask, lun, itt);
+        builder.header.referenced_task_tag.set(referenced_itt.get());
         builder
             .header
-            .referenced_task_tag
-            .set(referenced_itt.get());
-        builder.header.referenced_cmd_sn.set(referenced_cmd_sn.get());
+            .referenced_cmd_sn
+            .set(referenced_cmd_sn.get());
         builder
     }
 
@@ -140,7 +139,6 @@ impl TaskManagementRequestBuilder {
         self.header.exp_stat_sn.set(value.get());
         self
     }
-
 }
 
 impl SendingData for TaskManagementRequest {
@@ -189,7 +187,12 @@ impl BasicHeaderSegment for TaskManagementRequest {
     }
 
     fn get_data_length_bytes(&self) -> usize {
-        u32::from_be_bytes([0, self.data_segment_length[0], self.data_segment_length[1], self.data_segment_length[2]]) as usize
+        u32::from_be_bytes([
+            0,
+            self.data_segment_length[0],
+            self.data_segment_length[1],
+            self.data_segment_length[2],
+        ]) as usize
     }
 
     fn set_data_length_bytes(&mut self, _: u32) {

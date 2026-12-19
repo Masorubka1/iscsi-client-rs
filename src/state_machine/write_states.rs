@@ -171,7 +171,7 @@ impl Start {
             pdu.append_data(&ctx.payload[0..imm_len])?;
         }
 
-        io.start(&ctx.conn, ctx.itt, pdu).await?;
+        io.start_scsi(&ctx.conn, pdu).await?;
         ctx.sent_bytes = imm_len;
         Ok(())
     }

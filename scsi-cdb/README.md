@@ -19,3 +19,20 @@ CdbRequestSense, ModeSense, ModeSense10 and ReportLuns from
 [Microsoft OpenVMM scsi_defs](https://github.com/microsoft/openvmm/blob/1f64ee1b669708b2938e2c66333b7cb9502c881f/vm/devices/storage/scsi_defs/src/lib.rs).
 The original MIT notice is in LICENSE-OpenVMM. Project code is licensed
 under AGPL-3.0-or-later.
+
+## Provisioning
+
+WRITE SAME takes one logical block of pattern data. The CDB specifies how
+many destination blocks to overwrite. UNMAP generates its own parameter list.
+Check provisioning support, block size and device limits before submitting
+either command. Reading deallocated blocks need not return zeroes on all targets.
+
+```rust
+use scsi_cdb::{Unmap, WriteSame10, WriteSame16};
+
+let repeat = WriteSame10::new(1024, 8)?.build();
+let repeat_large = WriteSame16::new(1 << 40, 8)?.build();
+let (cdb, data_out) = Unmap::new(&[(1024, 8), (4096, 16)])?.build();
+assert_eq!(data_out.len(), 40);
+# Ok::<(), anyhow::Error>(())
+```
