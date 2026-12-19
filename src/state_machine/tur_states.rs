@@ -6,20 +6,18 @@
 
 use std::{
     marker::PhantomData,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    client::{client::ClientConnection, pool_sessions::ExecuteEnv},
-    control_block::test_unit_ready::build_test_unit_ready,
+    client::{Exchange, client::ClientConnection, pool_sessions::ExecuteEnv},
     models::{
         command::{
             common::{ScsiStatus, TaskAttribute},
@@ -30,7 +28,7 @@ use crate::{
         data_fromat::{PduRequest, PduResponse},
         identifiers::{Itt, IttGen, Lun},
     },
-    state_machine::common::{StateMachine, StateMachineCtx, Transition},
+    state_machine::common::{StateMachine, StateMachineCtx, Transition, run},
 };
 
 /// This structure represents the context for a SCSI Test Unit Ready (TUR)
@@ -87,57 +85,6 @@ impl<'a> TurCtx<'a> {
             _lt: PhantomData,
         }
     }
-
-    async fn send_tur(&mut self) -> Result<()> {
-        build_test_unit_ready(&mut self.cbd, 0);
-
-        let cmd_sn = self.cmd_sn.fetch_add(1, Ordering::SeqCst);
-        let esn = self.exp_stat_sn.load(Ordering::SeqCst);
-
-        let header = ScsiCommandRequestBuilder::new()
-            .initiator_task_tag(self.itt)
-            .lun(self.lun.get())
-            .cmd_sn(cmd_sn)
-            .exp_stat_sn(esn)
-            .task_attribute(TaskAttribute::Simple)
-            .expected_data_transfer_length(0)
-            .scsi_descriptor_block(&self.cbd);
-
-        header.header.to_bhs_bytes(&mut self.buf)?;
-        let pdu = PduRequest::<ScsiCommandRequest>::new_request(self.buf, &self.conn.cfg);
-
-        self.conn.send_request(self.itt, pdu).await?;
-        Ok(())
-    }
-
-    async fn recv_tur_resp(&mut self) -> Result<()> {
-        let rsp = self
-            .conn
-            .read_response::<ScsiCommandResponse>(self.itt)
-            .await?;
-        self.last_response = Some(rsp);
-
-        let lr = self.last_response.as_ref().expect("saved above");
-        let hv = lr.header_view()?;
-
-        self.exp_stat_sn
-            .store(hv.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
-
-        let scsi_status = hv.status.decode()?;
-        if scsi_status != ScsiStatus::Good {
-            let data = lr.data()?;
-            if !data.is_empty() {
-                bail!(
-                    "TEST UNIT READY failed: status={:?}, sense ({} bytes)={:02X?}",
-                    scsi_status,
-                    data.len(),
-                    data
-                );
-            }
-            bail!("TEST UNIT READY failed: status={:?}", scsi_status);
-        }
-        Ok(())
-    }
 }
 
 /// Represents the initial state of a TUR operation.
@@ -156,39 +103,64 @@ pub enum TurStates {
     Wait(Wait),
 }
 
-type TurStepOut = Transition<TurStates, Result<()>>;
+type TurStepOut = Result<Transition<TurStates>>;
 
-impl<'ctx> StateMachine<TurCtx<'ctx>, TurStepOut> for Idle {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = TurStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        TurCtx<'ctx>: 'a;
+impl StateMachine<TurCtx<'_>, TurStepOut> for Idle {
+    async fn step(&self, ctx: &mut TurCtx<'_>, io: &mut Exchange) -> TurStepOut {
+        ctx.cbd = scsi_cdb::TestUnitReady::new().build();
 
-    fn step<'a>(&'a self, ctx: &'a mut TurCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            match ctx.send_tur().await {
-                Ok(()) => Transition::Next(TurStates::Wait(Wait), Ok(())),
-                Err(e) => Transition::Done(Err(e)),
-            }
-        })
+        let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
+
+        let header = ScsiCommandRequestBuilder::new()
+            .initiator_task_tag(ctx.itt)
+            .lun(ctx.lun.get())
+            .cmd_sn(cmd_sn)
+            .exp_stat_sn(esn)
+            .task_attribute(TaskAttribute::Simple)
+            .expected_data_transfer_length(0)
+            .scsi_descriptor_block(&ctx.cbd);
+
+        header.header.to_bhs_bytes(&mut ctx.buf)?;
+        let pdu = PduRequest::<ScsiCommandRequest>::new_request(ctx.buf, &ctx.conn.cfg);
+
+        io.start(&ctx.conn, ctx.itt, pdu).await?;
+        Ok(Transition::Next(TurStates::Wait(Wait)))
     }
 }
 
-impl<'ctx> StateMachine<TurCtx<'ctx>, TurStepOut> for Wait {
-    type StepResult<'a>
-        = Pin<Box<dyn std::future::Future<Output = TurStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        TurCtx<'ctx>: 'a;
+impl StateMachine<TurCtx<'_>, TurStepOut> for Wait {
+    async fn step(&self, ctx: &mut TurCtx<'_>, io: &mut Exchange) -> TurStepOut {
+        let rsp = io.recv::<ScsiCommandResponse>().await?;
+        let hv = rsp.header_view()?;
 
-    fn step<'a>(&'a self, ctx: &'a mut TurCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            match ctx.recv_tur_resp().await {
-                Ok(()) => Transition::Done(Ok(())),
-                Err(e) => Transition::Done(Err(e)),
+        ctx.exp_stat_sn
+            .store(hv.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+
+        let scsi_status = hv.status.decode()?;
+        if scsi_status != ScsiStatus::Good {
+            let data = rsp.data()?;
+            if !data.is_empty() {
+                bail!(
+                    "TEST UNIT READY failed: status={:?}, sense ({} bytes)={:02X?}",
+                    scsi_status,
+                    data.len(),
+                    data
+                );
             }
-        })
+            bail!("TEST UNIT READY failed: status={:?}", scsi_status);
+        }
+        ctx.last_response = Some(rsp);
+        Ok(Transition::Done)
+    }
+}
+
+impl StateMachine<TurCtx<'_>, TurStepOut> for TurStates {
+    async fn step(&self, ctx: &mut TurCtx<'_>, io: &mut Exchange) -> TurStepOut {
+        match self {
+            TurStates::Idle(s) => s.step(ctx, io).await,
+            TurStates::Wait(s) => s.step(ctx, io).await,
+        }
     }
 }
 
@@ -201,28 +173,8 @@ impl<'ctx> StateMachineCtx<TurCtx<'ctx>, PduResponse<ScsiCommandResponse>>
     ) -> Result<PduResponse<ScsiCommandResponse>> {
         debug!("Loop TUR");
 
-        loop {
-            let state = self.state.take().context("state must be set TurCtx")?;
-            let tr = match state {
-                TurStates::Idle(s) => s.step(self).await,
-                TurStates::Wait(s) => s.step(self).await,
-            };
-
-            match tr {
-                Transition::Next(next, r) => {
-                    r?;
-                    self.state = Some(next);
-                },
-                Transition::Stay(Ok(_)) => {},
-                Transition::Stay(Err(e)) => return Err(e),
-                Transition::Done(r) => {
-                    r?;
-                    return self
-                        .last_response
-                        .take()
-                        .ok_or_else(|| anyhow!("no last response in ctx"));
-                },
-            }
-        }
+        let initial = self.state.take().context("state must be set TurCtx")?;
+        run(self, initial).await?;
+        self.last_response.take().context("no last response in ctx")
     }
 }

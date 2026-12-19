@@ -5,19 +5,18 @@
 
 use std::{
     marker::PhantomData,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    client::{client::ClientConnection, pool_sessions::ExecuteEnv},
+    client::{Exchange, client::ClientConnection, pool_sessions::ExecuteEnv},
     models::{
         common::HEADER_LEN,
         data_fromat::{PduRequest, PduResponse},
@@ -27,7 +26,7 @@ use crate::{
             response::NopInResponse,
         },
     },
-    state_machine::common::{StateMachine, StateMachineCtx, Transition},
+    state_machine::common::{StateMachine, StateMachineCtx, Transition, run},
 };
 
 #[derive(Debug)]
@@ -88,17 +87,14 @@ impl<'a> NopCtx<'a> {
 
     /// Validates the header of the last received NOP-In response.
     pub fn validate_last_response_header(&mut self) -> Result<&NopInResponse> {
-        match &self.last_response {
-            Some(l) => match l.header_view() {
-                Ok(last) => {
-                    self.exp_stat_sn
-                        .store(last.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
-                    Ok(last)
-                },
-                Err(e) => Err(e),
-            },
-            None => Err(anyhow!("no last response in ctx")),
-        }
+        let header = self
+            .last_response
+            .as_ref()
+            .context("missing NOP-In")?
+            .header_view()?;
+        self.exp_stat_sn
+            .store(header.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+        Ok(header)
     }
 
     /// Creates a new `NopCtx` for replying to a NOP-In.
@@ -123,34 +119,6 @@ impl<'a> NopCtx<'a> {
             _lt: PhantomData,
         })
     }
-
-    async fn send_nop_out(&mut self) -> Result<()> {
-        let exp_stat_sn = self.exp_stat_sn.load(Ordering::SeqCst);
-
-        let header = NopOutRequestBuilder::new()
-            .cmd_sn(self.cmd_sn)
-            .lun(self.lun)
-            .initiator_task_tag(self.itt)
-            .target_task_tag(self.ttt)
-            .exp_stat_sn(exp_stat_sn)
-            .immediate();
-
-        header.header.to_bhs_bytes(self.buf.as_mut_slice())?;
-
-        let builder = PduRequest::<NopOutRequest>::new_request(self.buf, &self.conn.cfg);
-        self.conn.send_request(self.itt, builder).await?;
-        Ok(())
-    }
-
-    async fn recieve_nop_in(&mut self) -> Result<()> {
-        match self.conn.read_response::<NopInResponse>(self.itt).await {
-            Ok(rsp) => {
-                self.last_response = Some(rsp);
-                Ok(())
-            },
-            Err(other) => bail!("got unexpected PDU: {:?}", other.to_string()),
-        }
-    }
 }
 
 /// Represents the initial state of a NOP-Out operation.
@@ -173,77 +141,70 @@ pub enum NopStates {
     Reply(Reply),
 }
 
-type NopStepOut = Transition<NopStates, Result<()>>;
+type NopStepOut = Result<Transition<NopStates>>;
 
-impl<'ctx> StateMachine<NopCtx<'ctx>, NopStepOut> for Start {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = NopStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        NopCtx<'ctx>: 'a;
+impl StateMachine<NopCtx<'_>, NopStepOut> for Start {
+    async fn step(&self, ctx: &mut NopCtx<'_>, io: &mut Exchange) -> NopStepOut {
+        let exp_stat_sn = ctx.exp_stat_sn.load(Ordering::SeqCst);
 
-    fn step<'a>(&'a self, ctx: &'a mut NopCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            match ctx.send_nop_out().await {
-                Ok(st) => Transition::Next(NopStates::Wait(Wait), Ok(st)),
-                Err(e) => Transition::Done(Err(e)),
-            }
-        })
+        let header = NopOutRequestBuilder::new()
+            .cmd_sn(ctx.cmd_sn)
+            .lun(ctx.lun)
+            .initiator_task_tag(ctx.itt)
+            .target_task_tag(ctx.ttt)
+            .exp_stat_sn(exp_stat_sn)
+            .immediate();
+
+        header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
+
+        let builder = PduRequest::<NopOutRequest>::new_request(ctx.buf, &ctx.conn.cfg);
+        io.start(&ctx.conn, ctx.itt, builder).await?;
+        Ok(Transition::Next(NopStates::Wait(Wait)))
     }
 }
 
-impl<'ctx> StateMachine<NopCtx<'ctx>, NopStepOut> for Wait {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = NopStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        NopCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut NopCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            match ctx.recieve_nop_in().await {
-                Ok(()) => Transition::Done(Ok(())),
-                Err(e) => Transition::Done(Err(e)),
-            }
-        })
+impl StateMachine<NopCtx<'_>, NopStepOut> for Wait {
+    async fn step(&self, ctx: &mut NopCtx<'_>, io: &mut Exchange) -> NopStepOut {
+        ctx.last_response = Some(
+            io.recv::<NopInResponse>()
+                .await
+                .context("expected NOP-In")?,
+        );
+        Ok(Transition::Done)
     }
 }
 
-impl<'ctx> StateMachine<NopCtx<'ctx>, NopStepOut> for Reply {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = NopStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        NopCtx<'ctx>: 'a;
+impl StateMachine<NopCtx<'_>, NopStepOut> for Reply {
+    async fn step(&self, ctx: &mut NopCtx<'_>, _io: &mut Exchange) -> NopStepOut {
+        ctx.validate_last_response_header()?;
 
-    fn step<'a>(&'a self, ctx: &'a mut NopCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            if let Err(e) = ctx.validate_last_response_header() {
-                return Transition::Done(Err(e));
-            }
+        // ITT for response NOP-In = 0xFFFF_FFFF (RESERVED)
+        let hdr = NopOutRequestBuilder::new()
+            .immediate()
+            .lun(0_u64)
+            .initiator_task_tag(Itt::RESERVED)
+            .target_task_tag(ctx.ttt)
+            .cmd_sn(ctx.cmd_sn)
+            .exp_stat_sn(ctx.exp_stat_sn.load(Ordering::SeqCst))
+            .header;
 
-            // ITT for response NOP-In = 0xFFFF_FFFF (RESERVED)
-            let hdr = NopOutRequestBuilder::new()
-                .immediate()
-                .lun(0_u64)
-                .initiator_task_tag(Itt::RESERVED)
-                .target_task_tag(ctx.ttt)
-                .cmd_sn(ctx.cmd_sn)
-                .exp_stat_sn(ctx.exp_stat_sn.load(Ordering::SeqCst))
-                .header;
+        hdr.to_bhs_bytes(ctx.buf.as_mut_slice())?;
+        let pdu = PduRequest::<NopOutRequest>::new_request(ctx.buf, &ctx.conn.cfg);
 
-            if let Err(e) = hdr.to_bhs_bytes(ctx.buf.as_mut_slice()) {
-                return Transition::Done(Err(e));
-            }
-            let pdu = PduRequest::<NopOutRequest>::new_request(ctx.buf, &ctx.conn.cfg);
+        // Response — fire-and-forget (ITT = RESERVED)
+        ctx.conn.send(pdu).await?;
 
-            // Response — fire-and-forget (ITT = RESERVED)
-            if let Err(e) = ctx.conn.send_request(Itt::RESERVED.into(), pdu).await {
-                return Transition::Done(Err(e));
-            }
+        Ok(Transition::Done)
+    }
+}
 
-            Transition::Done(Ok(()))
-        })
+impl StateMachine<NopCtx<'_>, NopStepOut> for NopStates {
+    async fn step(&self, ctx: &mut NopCtx<'_>, io: &mut Exchange) -> NopStepOut {
+        match self {
+            NopStates::Start(s) => s.step(ctx, io).await,
+            NopStates::Wait(s) => s.step(ctx, io).await,
+            NopStates::Reply(s) => s.step(ctx, io).await,
+        }
     }
 }
 
@@ -253,29 +214,8 @@ impl<'s> StateMachineCtx<NopCtx<'s>, PduResponse<NopInResponse>> for NopCtx<'s> 
         _cancel: &CancellationToken,
     ) -> Result<PduResponse<NopInResponse>> {
         debug!("Loop Nop");
-        loop {
-            let state = self.state.take().context("state must be set NopCtx")?;
-            let trans = match state {
-                NopStates::Start(s) => s.step(self).await,
-                NopStates::Wait(s) => s.step(self).await,
-                NopStates::Reply(s) => s.step(self).await,
-            };
-
-            match trans {
-                Transition::Next(next, r) => {
-                    r?;
-                    self.state = Some(next);
-                },
-                Transition::Stay(Ok(_)) => {},
-                Transition::Stay(Err(e)) => return Err(e),
-                Transition::Done(r) => {
-                    r?;
-                    return self
-                        .last_response
-                        .take()
-                        .ok_or_else(|| anyhow!("no last response in ctx"));
-                },
-            }
-        }
+        let initial = self.state.take().context("state must be set NopCtx")?;
+        run(self, initial).await?;
+        self.last_response.take().context("no last response in ctx")
     }
 }

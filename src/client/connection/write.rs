@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2012-2025 Andrei Maltsev
+
+use std::fmt::Debug;
+
+use anyhow::Result;
+use bytes::Bytes;
+use tracing::debug;
+
+use super::ClientConnection;
+use crate::{
+    client::{
+        exchange::PendingRequest, pdu_connection::ToBytes, transport::is_timeout_error,
+    },
+    models::{
+        common::HEADER_LEN, data_fromat::PduRequest, identifiers::Itt,
+        logout::request::LogoutRequest,
+    },
+};
+
+impl ClientConnection {
+    /// Optionally half-close the write side (send FIN). This is irreversible.
+    /// Useful for full shutdown after draining. The reader will still consume
+    /// any remaining inbound PDUs until EOF.
+    pub(crate) async fn half_close_writes(&self) -> Result<()> {
+        #[cfg(feature = "profiling-puffin")]
+        profiling::function_scope!();
+        self.transport.half_close_writes().await
+    }
+
+    /// Send a PDU without registering a new exchange (e.g. Data-Out).
+    pub(crate) async fn send(
+        &self,
+        mut request: impl ToBytes<Header = [u8; HEADER_LEN], Body = Bytes> + Debug,
+    ) -> Result<()> {
+        #[cfg(feature = "profiling-puffin")]
+        profiling::function_scope!();
+        self.ensure_active()?;
+
+        let (header, data) = request
+            .to_bytes(self.cfg.login.flow.max_recv_data_segment_length as usize)?;
+        debug!("SEND {request:?}");
+        debug!("Size_header: {} Size_data: {}", header.len(), data.len());
+
+        self.transport
+            .write_pdu(&header, &data)
+            .await
+            .map_err(|error| {
+                if is_timeout_error(&error) {
+                    self.poison(format!("write PDU timeout: {error}"));
+                }
+                error
+            })
+    }
+
+    pub(crate) async fn send_request(
+        &self,
+        itt: Itt,
+        request: impl ToBytes<Header = [u8; HEADER_LEN], Body = Bytes> + Debug,
+    ) -> Result<PendingRequest> {
+        let pending = self.pending.register(itt)?;
+        // Register before checking the gate so shutdown cannot miss a new command.
+        self.ensure_writable()?;
+        self.send(request).await?;
+        Ok(pending)
+    }
+
+    /// Logout is the final exchange after admission of new commands has
+    /// stopped.
+    pub(crate) async fn send_logout(
+        &self,
+        itt: Itt,
+        request: PduRequest<LogoutRequest>,
+    ) -> Result<PendingRequest> {
+        let pending = self.pending.register(itt)?;
+        self.send(request).await?;
+        Ok(pending)
+    }
+}

@@ -65,7 +65,7 @@ jobs:
       - *fetch-cargo
 
       - name: clippy check
-        run: cargo clippy --offline --tests --examples --benches --no-deps --all-targets -- -D warnings
+        run: cargo clippy --workspace --offline --tests --examples --benches --no-deps --all-targets -- -D warnings
 
   cargo-deny:
     name: cargo-deny
@@ -91,6 +91,9 @@ jobs:
 
       - *cache-cargo
       - *fetch-cargo
+
+      - name: Test SCSI commands and parsers
+        run: cargo test --locked --offline -p scsi-cdb
 
       - name: Run tests
         # internal_tests loads integration tests that require a live target.
@@ -131,6 +134,10 @@ jobs:
 
       - *cache-cargo
       - *fetch-cargo
+
+      # Offline verification fails to resolve the checksum of the local scsi-cdb archive.
+      - name: Verify workspace packages
+        run: cargo package --workspace --locked
 
       - name: Build integration test binary
         run: |

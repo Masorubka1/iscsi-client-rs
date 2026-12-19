@@ -5,7 +5,6 @@
 
 use std::{
     marker::PhantomData,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -18,14 +17,14 @@ use tracing::debug;
 
 use crate::{
     cfg::enums::YesNo,
-    client::{client::ClientConnection, pool_sessions::ExecuteEnv},
+    client::{Exchange, client::ClientConnection, pool_sessions::ExecuteEnv},
     models::{
         command::{
             common::{ResponseCode, ScsiStatus, TaskAttribute},
             request::{ScsiCommandRequest, ScsiCommandRequestBuilder},
             response::ScsiCommandResponse,
         },
-        common::{BasicHeaderSegment, Builder, HEADER_LEN, SendingData},
+        common::{Builder, HEADER_LEN, SendingData},
         data::{
             request::{ScsiDataOut, ScsiDataOutBuilder},
             sense_data::SenseData,
@@ -34,7 +33,7 @@ use crate::{
         identifiers::{Itt, IttGen, Lun, Ttt},
         ready_2_transfer::response::ReadyToTransfer,
     },
-    state_machine::common::{StateMachine, StateMachineCtx, Transition},
+    state_machine::common::{StateMachine, StateMachineCtx, Transition, run},
 };
 
 /// This structure represents the context for a SCSI Write operation.
@@ -104,124 +103,6 @@ impl<'a> WriteCtx<'a> {
         }
     }
 
-    /// Sends the SCSI Write command.
-    async fn send_write_command(&mut self) -> Result<()> {
-        let cmd_sn = self.cmd_sn.fetch_add(1, Ordering::SeqCst);
-        let esn = self.exp_stat_sn.load(Ordering::SeqCst);
-
-        self.total_bytes = self.payload.len();
-
-        let header = ScsiCommandRequestBuilder::new()
-            .lun(self.lun.get())
-            .initiator_task_tag(self.itt)
-            .cmd_sn(cmd_sn)
-            .exp_stat_sn(esn)
-            .expected_data_transfer_length(self.total_bytes as u32)
-            .scsi_descriptor_block(&self.cdb)
-            .write()
-            .task_attribute(TaskAttribute::Simple);
-
-        header.header.to_bhs_bytes(&mut self.buf)?;
-        let pdu = PduRequest::<ScsiCommandRequest>::new_request(self.buf, &self.conn.cfg);
-        self.conn.send_request(self.itt, pdu).await?;
-
-        Ok(())
-    }
-
-    async fn recv_r2t(&self, itt: Itt) -> Result<PduResponse<ReadyToTransfer>> {
-        let r2t: PduResponse<ReadyToTransfer> = self.conn.read_response(itt).await?;
-        let header = r2t.header_view()?;
-        self.exp_stat_sn
-            .store(header.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
-        Ok(r2t)
-    }
-
-    /// Sends a window of data to the target.
-    async fn send_data(
-        &mut self,
-        itt: Itt,
-        ttt: Ttt,
-        offset: usize,
-        len: usize,
-    ) -> Result<usize> {
-        let mut next_data_sn = 0;
-        if len == 0 {
-            bail!("Refuse to send Data-Out with zero length");
-        }
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| anyhow!("offset+len overflow"))?;
-        if end > self.payload.len() {
-            bail!(
-                "Data window [{offset}..{end}) exceeds payload {}",
-                self.payload.len()
-            );
-        }
-
-        let mrdsl = self.peer_mrdsl();
-        if mrdsl == 0 {
-            bail!("MRDSL is zero");
-        }
-        let to_send_total = len;
-
-        let mut sent = 0usize;
-        while sent < to_send_total {
-            let take = (to_send_total - sent).min(mrdsl);
-            let off = offset + sent;
-            let last_chunk_in_window = sent + take == to_send_total;
-
-            let header = ScsiDataOutBuilder::new()
-                .lun(self.lun.get())
-                .initiator_task_tag(itt.get())
-                .target_transfer_tag(ttt.get())
-                .exp_stat_sn(self.exp_stat_sn.load(Ordering::SeqCst))
-                .buffer_offset(off as u32)
-                .data_sn(next_data_sn);
-
-            header.header.to_bhs_bytes(self.buf.as_mut_slice())?;
-
-            let mut pdu =
-                PduRequest::<ScsiDataOut>::new_request(self.buf, &self.conn.cfg);
-
-            {
-                let h = pdu.header_view_mut()?;
-                if last_chunk_in_window {
-                    h.set_final_bit();
-                } else {
-                    h.set_continue_bit();
-                }
-            }
-
-            pdu.append_data(&self.payload[off..off + take])?;
-
-            self.conn.send_request(itt, pdu).await?;
-
-            next_data_sn = next_data_sn.wrapping_add(1);
-            sent += take;
-        }
-
-        Ok(sent)
-    }
-
-    async fn wait_scsi_response(&mut self, itt: Itt) -> Result<()> {
-        let rsp: PduResponse<ScsiCommandResponse> = self.conn.read_response(itt).await?;
-        let header = rsp.header_view()?;
-        self.exp_stat_sn
-            .store(header.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
-
-        if header.response.decode()? != ResponseCode::CommandCompleted {
-            bail!("WRITE failed: response={:?}", header.response);
-        }
-        if header.status.decode()? != ScsiStatus::Good {
-            let sense = SenseData::parse(rsp.data()?)?;
-            bail!("WRITE failed: {:?}", sense);
-        }
-
-        self.last_response = Some(rsp);
-
-        Ok(())
-    }
-
     /// Returns whether the peer expects an initial R2T.
     #[inline]
     fn peer_initial_r2t(&self) -> bool {
@@ -251,99 +132,106 @@ impl<'a> WriteCtx<'a> {
     fn peer_mrdsl(&self) -> usize {
         self.conn.cfg.login.flow.max_recv_data_segment_length as usize
     }
-
-    /// Sends the SCSI Write command with immediate data.
-    async fn send_write_cmd_with_immediate(&mut self, imm_len: usize) -> Result<()> {
-        let cmd_sn = self.cmd_sn.fetch_add(1, Ordering::SeqCst);
-        let esn = self.exp_stat_sn.load(Ordering::SeqCst);
-        self.total_bytes = self.payload.len();
-
-        let header = ScsiCommandRequestBuilder::new()
-            .lun(self.lun.get())
-            .initiator_task_tag(self.itt)
-            .cmd_sn(cmd_sn)
-            .exp_stat_sn(esn)
-            .expected_data_transfer_length(self.total_bytes as u32)
-            .scsi_descriptor_block(&self.cdb)
-            .write()
-            .task_attribute(TaskAttribute::Simple);
-
-        header.header.to_bhs_bytes(&mut self.buf)?;
-        let mut pdu =
-            PduRequest::<ScsiCommandRequest>::new_request(self.buf, &self.conn.cfg);
-
-        if imm_len > 0 {
-            pdu.append_data(&self.payload[0..imm_len])?;
-        }
-
-        self.conn.send_request(self.itt, pdu).await?;
-        self.sent_bytes = imm_len;
-        Ok(())
-    }
-
-    /// Sends an unsolicited window of data.
-    async fn send_unsolicited_window(
-        &mut self,
-        offset: usize,
-        len: usize,
-    ) -> Result<usize> {
-        let mrdsl = self.peer_mrdsl();
-        if len == 0 {
-            return Ok(0);
-        }
-        if offset + len > self.payload.len() {
-            bail!(
-                "unsolicited window [{offset}..{}) exceeds payload {}",
-                offset + len,
-                self.payload.len()
-            );
-        }
-
-        let mut next_data_sn = 0u32;
-        let mut sent = 0usize;
-        while sent < len {
-            let take = (len - sent).min(mrdsl);
-            let off = offset + sent;
-            let last = sent + take == len;
-
-            let header = ScsiDataOutBuilder::new()
-                .lun(self.lun.get())
-                .initiator_task_tag(self.itt.get())
-                .target_transfer_tag(Ttt::NONE)
-                .exp_stat_sn(self.exp_stat_sn.load(Ordering::SeqCst))
-                .buffer_offset(off as u32)
-                .data_sn(next_data_sn);
-
-            header.header.to_bhs_bytes(self.buf.as_mut_slice())?;
-
-            let mut pdu =
-                PduRequest::<ScsiDataOut>::new_request(self.buf, &self.conn.cfg);
-            {
-                let h = pdu.header_view_mut()?;
-                h.set_data_length_bytes(take as u32);
-                if last {
-                    h.set_final_bit();
-                } else {
-                    h.set_continue_bit();
-                }
-            }
-            pdu.append_data(&self.payload[off..off + take])?;
-            self.conn.send_request(self.itt, pdu).await?;
-
-            next_data_sn = next_data_sn.wrapping_add(1);
-            sent += take;
-        }
-        Ok(sent)
-    }
 }
 
 /// Represents the initial state of a write operation.
 #[derive(Debug)]
 pub struct Start;
 
+impl Start {
+    /// Sends a WRITE command with an optional immediate payload.
+    async fn send_write_command(
+        ctx: &mut WriteCtx<'_>,
+        io: &mut Exchange,
+        first_burst: usize,
+    ) -> Result<()> {
+        let imm_len = first_burst.min(ctx.peer_mrdsl());
+        let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
+        ctx.total_bytes = ctx.payload.len();
+
+        let header = ScsiCommandRequestBuilder::new()
+            .lun(ctx.lun.get())
+            .initiator_task_tag(ctx.itt)
+            .cmd_sn(cmd_sn)
+            .exp_stat_sn(esn)
+            .expected_data_transfer_length(ctx.total_bytes as u32)
+            .scsi_descriptor_block(&ctx.cdb)
+            .write()
+            .task_attribute(TaskAttribute::Simple);
+
+        header.header.to_bhs_bytes(&mut ctx.buf)?;
+        let mut pdu =
+            PduRequest::<ScsiCommandRequest>::new_request(ctx.buf, &ctx.conn.cfg);
+
+        if imm_len < first_burst {
+            pdu.header_view_mut()?.set_continue_bit();
+        }
+        if imm_len > 0 {
+            pdu.append_data(&ctx.payload[0..imm_len])?;
+        }
+
+        io.start(&ctx.conn, ctx.itt, pdu).await?;
+        ctx.sent_bytes = imm_len;
+        Ok(())
+    }
+}
+
 /// Represents the state of waiting for a Ready To Transfer (R2T) PDU.
 #[derive(Debug)]
 pub struct WaitR2T;
+
+/// Sends a window of data to the target.
+async fn send_window(
+    ctx: &mut WriteCtx<'_>,
+    io: &mut Exchange,
+    ttt: u32,
+    offset: usize,
+    len: usize,
+) -> Result<usize> {
+    if len == 0 {
+        bail!("Refuse to send Data-Out with zero length");
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| anyhow!("offset+len overflow"))?;
+    if end > ctx.payload.len() {
+        bail!(
+            "Data window [{offset}..{end}) exceeds payload {}",
+            ctx.payload.len()
+        );
+    }
+
+    let mrdsl = ctx.peer_mrdsl();
+    if mrdsl == 0 {
+        bail!("MRDSL is zero");
+    }
+
+    for (data_sn, chunk) in ctx.payload[offset..end].chunks(mrdsl).enumerate() {
+        let off = offset + data_sn * mrdsl;
+        let header = ScsiDataOutBuilder::new()
+            .lun(ctx.lun.get())
+            .initiator_task_tag(ctx.itt.get())
+            .target_transfer_tag(ttt)
+            .exp_stat_sn(ctx.exp_stat_sn.load(Ordering::SeqCst))
+            .buffer_offset(off as u32)
+            .data_sn(data_sn as u32);
+
+        header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
+
+        let mut pdu = PduRequest::<ScsiDataOut>::new_request(ctx.buf, &ctx.conn.cfg);
+
+        let h = pdu.header_view_mut()?;
+        if off + chunk.len() == end {
+            h.set_final_bit();
+        } else {
+            h.set_continue_bit();
+        }
+        pdu.append_data(chunk)?;
+        io.send_data(pdu).await?;
+    }
+    Ok(len)
+}
 
 /// Represents the final state of a write operation.
 #[derive(Debug)]
@@ -360,150 +248,91 @@ pub enum WriteStates {
     Finish(Finish),
 }
 
-pub type WriteStep = Transition<WriteStates, Result<()>>;
+pub type WriteStep = Result<Transition<WriteStates>>;
 
-/// IssueCmd
-///
-/// 1) Send SCSI Command (WRITE) with *no* data in the command PDU.
-/// 2) If payload is empty → go straight to waiting for SCSI Response. Otherwise
-///    → wait for R2T.
-impl<'ctx> StateMachine<WriteCtx<'ctx>, WriteStep> for Start {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = WriteStep> + Send + 'a>>
-    where
-        Self: 'a,
-        WriteCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut WriteCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            ctx.total_bytes = ctx.payload.len();
-
-            let use_immediate = !ctx.peer_initial_r2t() && ctx.peer_immediate_data();
-            if use_immediate && ctx.total_bytes > 0 {
-                let fbl = ctx
-                    .peer_first_burst()
-                    .min(ctx.peer_max_burst())
-                    .min(ctx.total_bytes);
-                let imm_len = fbl.min(ctx.peer_mrdsl());
-                if let Err(e) = ctx.send_write_cmd_with_immediate(imm_len).await {
-                    return Transition::Done(Err(e));
-                }
-
-                if fbl > imm_len {
-                    match ctx.send_unsolicited_window(imm_len, fbl - imm_len).await {
-                        Ok(s) => {
-                            ctx.sent_bytes += s;
-                        },
-                        Err(e) => return Transition::Done(Err(e)),
-                    }
-                }
-
-                if ctx.sent_bytes >= ctx.total_bytes {
-                    Transition::Next(WriteStates::Finish(Finish), Ok(()))
-                } else {
-                    Transition::Next(WriteStates::WaitR2T(WaitR2T), Ok(()))
-                }
-            } else {
-                if let Err(e) = ctx.send_write_command().await {
-                    return Transition::Done(Err(e));
-                }
-                if ctx.total_bytes == 0 {
-                    Transition::Next(WriteStates::Finish(Finish), Ok(()))
-                } else {
-                    Transition::Next(WriteStates::WaitR2T(WaitR2T), Ok(()))
-                }
-            }
-        })
+/// Send the command and any permitted first burst before waiting for R2T or
+/// status.
+impl StateMachine<WriteCtx<'_>, WriteStep> for Start {
+    async fn step(&self, ctx: &mut WriteCtx<'_>, io: &mut Exchange) -> WriteStep {
+        let first_burst = if !ctx.peer_initial_r2t() && ctx.peer_immediate_data() {
+            ctx.peer_first_burst()
+                .min(ctx.peer_max_burst())
+                .min(ctx.payload.len())
+        } else {
+            0
+        };
+        Self::send_write_command(ctx, io, first_burst).await?;
+        let immediate = ctx.sent_bytes;
+        if first_burst > immediate {
+            ctx.sent_bytes +=
+                send_window(ctx, io, Ttt::NONE, immediate, first_burst - immediate)
+                    .await?;
+        }
+        if ctx.sent_bytes >= ctx.total_bytes {
+            Ok(Transition::Next(WriteStates::Finish(Finish)))
+        } else {
+            Ok(Transition::Next(WriteStates::WaitR2T(WaitR2T)))
+        }
     }
 }
 
-/// WaitR2T
-///
-/// Await an R2T. Compute the data window (offset,len) safely,
-/// then move to SendWindow. We assume sequential windows.
-impl<'ctx> StateMachine<WriteCtx<'ctx>, WriteStep> for WaitR2T {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = WriteStep> + Send + 'a>>
-    where
-        Self: 'a,
-        WriteCtx<'ctx>: 'a;
+/// Each R2T starts a new Data-Out sequence.
+impl StateMachine<WriteCtx<'_>, WriteStep> for WaitR2T {
+    async fn step(&self, ctx: &mut WriteCtx<'_>, io: &mut Exchange) -> WriteStep {
+        let r2t = io.recv::<ReadyToTransfer>().await?;
+        let h = r2t.header_view().context("failed read ReadyToTransfer")?;
+        ctx.exp_stat_sn
+            .store(h.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+        let ttt =
+            Ttt::new(h.target_transfer_tag.get()).context("invalid R2T transfer tag")?;
+        let offset = h.buffer_offset.get() as usize;
+        let want = h.desired_data_transfer_length.get() as usize;
 
-    fn step<'a>(&'a self, ctx: &'a mut WriteCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let itt = ctx.itt;
-            let r2t = match ctx.recv_r2t(itt).await {
-                Ok(v) => v,
-                Err(e) => return Transition::Done(Err(e)),
-            };
-            let h = match r2t.header_view() {
-                Ok(h) => h,
-                Err(e) => {
-                    return Transition::Done(Err(anyhow!(
-                        "failed read ReadyToTransfer: {e}"
-                    )));
-                },
-            };
+        if offset >= ctx.payload.len() {
+            bail!(
+                "R2T buffer_offset {} beyond payload {}",
+                offset,
+                ctx.payload.len()
+            );
+        }
+        let remaining = ctx.payload.len() - offset;
+        let len = want.min(remaining);
+        if len == 0 {
+            bail!(
+                "R2T window has zero DesiredDataTransferLength (offset={offset}, \
+                 want={want})"
+            );
+        }
 
-            let ttt = match Ttt::new(h.target_transfer_tag.get()) {
-                Ok(ttt) => ttt,
-                Err(e) => {
-                    return Transition::Done(Err(anyhow!(
-                        "failed read ReadyToTransfer: {e}"
-                    )));
-                },
-            };
-            let offset = h.buffer_offset.get() as usize;
-            let want = h.desired_data_transfer_length.get() as usize;
+        let sent = send_window(ctx, io, ttt.get(), offset, len).await?;
+        ctx.sent_bytes = ctx.sent_bytes.saturating_add(sent);
 
-            if offset >= ctx.payload.len() {
-                return Transition::Done(Err(anyhow!(
-                    "R2T buffer_offset {} beyond payload {}",
-                    offset,
-                    ctx.payload.len()
-                )));
-            }
-            let remaining = ctx.payload.len() - offset;
-            let len = want.min(remaining);
-            if len == 0 {
-                return Transition::Done(Err(anyhow!(
-                    "R2T window has zero DesiredDataTransferLength (offset={offset}, \
-                     want={want})"
-                )));
-            }
-
-            let sent = match ctx.send_data(itt, ttt, offset, len).await {
-                Ok(x) => x,
-                Err(e) => return Transition::Done(Err(e)),
-            };
-            ctx.sent_bytes = ctx.sent_bytes.saturating_add(sent);
-
-            if ctx.sent_bytes >= ctx.total_bytes {
-                Transition::Next(WriteStates::Finish(Finish), Ok(()))
-            } else {
-                Transition::Stay(Ok(()))
-            }
-        })
+        if ctx.sent_bytes >= ctx.total_bytes {
+            Ok(Transition::Next(WriteStates::Finish(Finish)))
+        } else {
+            Ok(Transition::Stay)
+        }
     }
 }
 
-/// WaitResp
-///
 /// Final step: wait for SCSI Command Response and validate GOOD status.
-impl<'ctx> StateMachine<WriteCtx<'ctx>, WriteStep> for Finish {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = WriteStep> + Send + 'a>>
-    where
-        Self: 'a,
-        WriteCtx<'ctx>: 'a;
+impl StateMachine<WriteCtx<'_>, WriteStep> for Finish {
+    async fn step(&self, ctx: &mut WriteCtx<'_>, io: &mut Exchange) -> WriteStep {
+        let rsp: PduResponse<ScsiCommandResponse> = io.recv().await?;
+        let header = rsp.header_view()?;
+        ctx.exp_stat_sn
+            .store(header.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
 
-    fn step<'a>(&'a self, ctx: &'a mut WriteCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let itt = ctx.itt;
-            match ctx.wait_scsi_response(itt).await {
-                Ok(()) => Transition::Done(Ok(())),
-                Err(e) => Transition::Done(Err(e)),
-            }
-        })
+        if header.response.decode()? != ResponseCode::CommandCompleted {
+            bail!("WRITE failed: response={:?}", header.response);
+        }
+        if header.status.decode()? != ScsiStatus::Good {
+            let sense = SenseData::parse(rsp.data()?)?;
+            bail!("WRITE failed: {:?}", sense);
+        }
+
+        ctx.last_response = Some(rsp);
+        Ok(Transition::Done)
     }
 }
 
@@ -518,43 +347,29 @@ pub struct WriteOutcome {
     pub total_bytes: usize,
 }
 
+impl StateMachine<WriteCtx<'_>, WriteStep> for WriteStates {
+    async fn step(&self, ctx: &mut WriteCtx<'_>, io: &mut Exchange) -> WriteStep {
+        match self {
+            WriteStates::Start(s) => s.step(ctx, io).await,
+            WriteStates::WaitR2T(s) => s.step(ctx, io).await,
+            WriteStates::Finish(s) => s.step(ctx, io).await,
+        }
+    }
+}
+
 impl<'ctx> StateMachineCtx<WriteCtx<'ctx>, WriteOutcome> for WriteCtx<'ctx> {
     async fn execute(&mut self, _cancel: &CancellationToken) -> Result<WriteOutcome> {
         debug!("Loop WRITE");
 
-        loop {
-            let state = self.state.take().context("state must be set WriteCtx")?;
-            let tr = match &state {
-                WriteStates::Start(s) => s.step(self).await,
-                WriteStates::WaitR2T(s) => s.step(self).await,
-                WriteStates::Finish(s) => s.step(self).await,
-            };
-
-            match tr {
-                Transition::Next(next, r) => {
-                    r?;
-                    self.state = Some(next);
-                },
-                Transition::Stay(Ok(_)) => {
-                    self.state = Some(match state {
-                        WriteStates::Start(_) => WriteStates::Start(Start),
-                        WriteStates::WaitR2T(_) => WriteStates::WaitR2T(WaitR2T),
-                        WriteStates::Finish(_) => WriteStates::Finish(Finish),
-                    });
-                },
-                Transition::Stay(Err(e)) => return Err(e),
-                Transition::Done(r) => {
-                    r?;
-                    return Ok(WriteOutcome {
-                        last_response: self
-                            .last_response
-                            .take()
-                            .ok_or_else(|| anyhow!("no last response in ctx"))?,
-                        sent_bytes: self.sent_bytes,
-                        total_bytes: self.total_bytes,
-                    });
-                },
-            }
-        }
+        let initial = self.state.take().context("state must be set WriteCtx")?;
+        run(self, initial).await?;
+        Ok(WriteOutcome {
+            last_response: self
+                .last_response
+                .take()
+                .context("no last response in ctx")?,
+            sent_bytes: self.sent_bytes,
+            total_bytes: self.total_bytes,
+        })
     }
 }

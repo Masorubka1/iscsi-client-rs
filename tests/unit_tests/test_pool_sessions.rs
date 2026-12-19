@@ -51,6 +51,24 @@ async fn accept_login(
 
 #[tokio::test]
 async fn duplicate_cid_preserves_existing_connection() -> Result<()> {
+    check_rejected_connection(Tsih::new(1), Cid::ZERO, "CID=0 already exists").await
+}
+
+#[tokio::test]
+async fn unexpected_tsih_does_not_create_another_session() -> Result<()> {
+    check_rejected_connection(
+        Tsih::new(2),
+        Cid::from(1),
+        "expected TSIH=1, received TSIH=2",
+    )
+    .await
+}
+
+async fn check_rejected_connection(
+    second_tsih: Tsih,
+    cid: Cid,
+    expected_error: &str,
+) -> Result<()> {
     let mut cfg = Config::load_from_file("tests/config.yaml")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     cfg.login.transport.target_address = listener.local_addr()?.to_string();
@@ -59,10 +77,9 @@ async fn duplicate_cid_preserves_existing_connection() -> Result<()> {
     let server_stop = stop.clone();
     let tsih = Tsih::new(1);
 
-    // Complete both logins so the second attempt reaches the CID insertion.
     let server = tokio::spawn(async move {
         let mut peers = Vec::new();
-        for _ in 0..2 {
+        for tsih in [tsih, second_tsih] {
             let peer = accept_login(&listener, &negotiation, tsih).await?;
             peers.push(peer);
         }
@@ -88,15 +105,10 @@ async fn duplicate_cid_preserves_existing_connection() -> Result<()> {
         .context("missing CID")?
         .clone();
 
-    let duplicate = ClientConnection::connect(cfg, stop.child_token()).await?;
-    let result = pool
-        .add_connection_to_session(tsih, Cid::ZERO, duplicate)
-        .await;
-    let error = result.expect_err("duplicate CID must be rejected");
-    assert!(
-        error.to_string().contains("CID=0 already exists"),
-        "{error:#}"
-    );
+    let second = ClientConnection::connect(cfg, stop.child_token()).await?;
+    let result = pool.add_connection_to_session(tsih, cid, second).await;
+    let error = result.expect_err("invalid connection must be rejected");
+    assert!(error.to_string().contains(expected_error), "{error:#}");
 
     let after = session
         .conns
@@ -152,5 +164,47 @@ async fn unsolicited_nop_is_answered_by_the_owning_session() -> Result<()> {
     .await?;
     ready.send(()).expect("mock target exited before binding");
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn graceful_shutdown_sends_logout_after_quiescing_requests() -> Result<()> {
+    let mut cfg = Config::load_from_file("tests/config.yaml")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    cfg.login.transport.target_address = listener.local_addr()?.to_string();
+    let negotiation = login_keys_operational(&cfg);
+    let server = tokio::spawn(async move {
+        let mut peer = accept_login(&listener, &negotiation, Tsih::new(1)).await?;
+        let mut request = [0; HEADER_LEN];
+        peer.read_exact(&mut request)
+            .await
+            .context("missing Logout before FIN")?;
+        assert_eq!(request[0] & 0x3f, 0x06);
+        assert_eq!(request[1] & 0x7f, 0, "expected CloseSession");
+        let mut response = [0; HEADER_LEN];
+        response[0] = 0x26;
+        response[1] = 0x80;
+        response[16..20].copy_from_slice(&request[16..20]);
+        response[24..28].copy_from_slice(&11u32.to_be_bytes());
+        peer.write_all(&response).await?;
+        assert_eq!(peer.read(&mut request).await?, 0);
+        Ok::<_, anyhow::Error>(())
+    });
+    let pool = Pool::new(&cfg);
+    let conn = ClientConnection::connect(cfg.clone(), CancellationToken::new()).await?;
+    pool.login_and_insert(
+        Arc::from(cfg.login.identity.target_name.as_str()),
+        Isid::new([0, 1, 2, 3, 4, 5]),
+        Cid::ZERO,
+        conn.clone(),
+    )
+    .await?;
+    timeout(
+        Duration::from_secs(2),
+        pool.shutdown_gracefully(Duration::from_secs(1)),
+    )
+    .await??;
+    timeout(Duration::from_secs(2), server).await???;
+    conn.kill_now();
     Ok(())
 }

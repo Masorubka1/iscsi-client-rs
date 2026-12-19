@@ -1,24 +1,20 @@
-//! This module manages client connections, sessions, and the session pool.
+//! iSCSI connections, request exchanges, and session management.
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-#![allow(clippy::module_inception)]
-/// The main iSCSI client implementation.
-pub mod client;
-#[cfg(test)]
-mod client_faults_tests;
-mod common;
-mod connection_state;
-/// Traits for handling PDU serialization and deserialization.
-pub mod pdu_connection;
-mod pending_requests;
-/// Manages a pool of iSCSI sessions.
-pub mod pool_sessions;
-/// Session state, command execution, and recovery.
+pub mod connection;
+mod exchange;
+pub mod pool;
 pub mod session;
 mod transport;
 
+// Preserve the original public import paths.
+pub use connection as client;
+pub use exchange::Exchange;
+pub use pool as pool_sessions;
+pub use transport::codec as pdu_connection;
+
 #[cfg(test)]
-#[path = "../../tests/unit_tests/test_pending_requests.rs"]
-mod test_pending_requests;
+#[path = "../../tests/unit_tests/client/mod.rs"]
+mod tests;

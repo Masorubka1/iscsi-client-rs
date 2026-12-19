@@ -10,27 +10,36 @@ use std::future::Future;
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
+use crate::client::Exchange;
+
 /// Represents the outcome of a state transition.
-pub enum Transition<S, R> {
+pub enum Transition<S> {
     /// Move to the next state.
-    Next(S, R),
-    /// Remain in the current state.
-    Stay(R),
-    /// The state machine has completed.
-    Done(R),
+    Next(S),
+    /// Repeat this step with the same exchange.
+    Stay,
+    /// The command has completed.
+    Done,
 }
 
-/// A trait for defining a state machine.
-pub trait StateMachine<Ctx, Resp>: Sized {
-    /// The future returned by the `step` method.
-    type StepResult<'a>: Future<Output = Resp> + Send + 'a
-    where
-        Self: 'a,
-        Resp: 'a,
-        Ctx: 'a;
+/// One protocol step. Errors stop execution immediately.
+pub trait StateMachine<Ctx, Resp> {
+    fn step(&self, ctx: &mut Ctx, io: &mut Exchange)
+    -> impl Future<Output = Resp> + Send;
+}
 
-    /// Executes a single step of the state machine.
-    fn step<'a>(&'a self, ctx: &'a mut Ctx) -> Self::StepResult<'a>;
+/// Keep the exchange alive across transitions and release it on every exit,
+/// including cancellation of the execution future.
+pub(crate) async fn run<Ctx, S>(ctx: &mut Ctx, mut state: S) -> Result<()>
+where S: StateMachine<Ctx, Result<Transition<S>>> {
+    let mut io = Exchange::default();
+    loop {
+        match state.step(ctx, &mut io).await? {
+            Transition::Next(next) => state = next,
+            Transition::Stay => continue,
+            Transition::Done => return Ok(()),
+        }
+    }
 }
 
 /// A trait for executing a state machine.
