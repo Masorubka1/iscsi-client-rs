@@ -24,12 +24,16 @@ write_files:
       targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1/portals create 0.0.0.0 3260 || true
       targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1/luns create /backstores/fileio/backing lun=1
 
-      if [ "$(cat /etc/lio-test-mode)" = chap ]; then
+      mode=$(cat /etc/lio-test-mode)
+      if [ "$mode" = chap ] || [ "$mode" = mutual ]; then
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set attribute authentication=1
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set attribute generate_node_acls=0
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set attribute demo_mode_write_protect=0
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1/acls create iqn.2004-10.com.ubuntu:01:c676ed18968f
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1/acls/iqn.2004-10.com.ubuntu:01:c676ed18968f set auth userid=testuser password=secretpass
+        if [ "$mode" = mutual ]; then
+          targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1/acls/iqn.2004-10.com.ubuntu:01:c676ed18968f set auth mutual_userid=testtarget mutual_password=targetsecret1234
+        fi
       else
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set attribute authentication=0
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set attribute generate_node_acls=1

@@ -1,0 +1,56 @@
+login:
+  identity:
+    SessionType: Normal
+    InitiatorName: iqn.2004-10.com.ubuntu:01:c676ed18968f
+    InitiatorAlias: ubuntu
+    TargetName: iqn.2025-08.com.example:disk0
+  auth:
+    AuthMethod: MutualCHAP
+    initiator:
+      username: testuser
+      secret: secretpass
+    target:
+      username: testtarget
+      secret: targetsecret1234
+
+  integrity:
+    HeaderDigest: None
+    DataDigest: None
+
+  flow:
+    MaxRecvDataSegmentLength: 262144
+    MaxBurstLength: 262144
+    FirstBurstLength: 65536
+
+  write_flow:
+    InitialR2T: Yes
+    ImmediateData: Yes
+    MaxOutstandingR2T: 1
+
+  ordering:
+    DataPDUInOrder: Yes
+    DataSequenceInOrder: Yes
+
+  recovery:
+    ErrorRecoveryLevel: 0
+
+  timers:
+    DefaultTime2Wait: 2
+    DefaultTime2Retain: 0
+
+  limits:
+    MaxConnections: 1
+
+  extensions:
+    IFMarker: "No"
+    OFMarker: "No"
+
+  transport:
+    TargetAddress: 127.0.0.1:3264
+    TargetPortalGroupTag: 1
+
+runtime:
+  MaxSessions: 2
+  TimeoutConnection: 5
+  ResponseQueueCapacity: 256
+  MaxConnectionRecoveryAttempts: 3

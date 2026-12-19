@@ -54,3 +54,35 @@ async fn login_and_tur() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "resets a whole LUN, run only against an isolated test target"]
+async fn logical_unit_reset() -> Result<()> {
+    use iscsi_client_rs::models::{
+        identifiers::Cid, task_management::response::TaskManagementResponseCode,
+    };
+
+    let cfg = load_config()?;
+    let pool = Pool::new(&cfg);
+    let cid = Cid::ZERO;
+    let tsih = pool
+        .login_and_insert(
+            Arc::from(cfg.login.identity.target_name.as_str()),
+            test_isid(),
+            cid,
+            connect_cfg(&cfg).await?,
+        )
+        .await?;
+    let session = pool.session(tsih)?;
+    let lun = get_lun();
+    assert_eq!(
+        session.logical_unit_reset(cid, lun).await?,
+        TaskManagementResponseCode::FunctionComplete
+    );
+    // Consume a possible Unit Attention on the first command after reset.
+    let tur = |env| TurCtx::from_execute_env(env, lun);
+    let _ = session.execute_with_ctx(cid, tur).await;
+    session.execute_with_ctx(cid, tur).await?;
+    pool.shutdown_gracefully(Duration::from_secs(10)).await?;
+    Ok(())
+}

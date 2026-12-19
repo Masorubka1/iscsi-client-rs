@@ -327,3 +327,147 @@ fn chap_step4_oper_to_ff_with_ops() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn mutual_credentials_require_different_secrets_and_redact_debug() -> Result<()> {
+    let mut cfg = Config::load_from_file("tests/configs/lio/mutual.yaml")?;
+    let AuthConfig::MutualChap { initiator, target } = &mut cfg.login.auth else {
+        bail!("missing credentials");
+    };
+    assert!(!format!("{initiator:?}").contains(&initiator.secret));
+    assert!(!format!("{target:?}").contains(&target.secret));
+    target.secret.clone_from(&initiator.secret);
+    assert!(cfg.validate_and_normalize().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mutual_chap_verifies_target_before_operational_login() -> Result<()> {
+    use std::{sync::Arc, time::Duration};
+
+    use iscsi_client_rs::client::{client::ClientConnection, pool_sessions::Pool};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    async fn receive(peer: &mut TcpStream) -> Result<([u8; HEADER_LEN], Vec<u8>)> {
+        let mut header = [0; HEADER_LEN];
+        peer.read_exact(&mut header).await?;
+        let size = u32::from_be_bytes([0, header[5], header[6], header[7]]) as usize;
+        let mut data = vec![0; size.next_multiple_of(4)];
+        peer.read_exact(&mut data).await?;
+        data.truncate(size);
+        Ok((header, data))
+    }
+
+    async fn reply(
+        peer: &mut TcpStream,
+        request: [u8; HEADER_LEN],
+        flags: u8,
+        sn: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        let mut rsp = [0; HEADER_LEN];
+        rsp[..2].copy_from_slice(&[0x23, flags]);
+        rsp[5..8].copy_from_slice(&(data.len() as u32).to_be_bytes()[1..]);
+        rsp[8..20].copy_from_slice(&request[8..20]);
+        if flags == 0x87 {
+            rsp[15] = 1;
+        }
+        rsp[24..28].copy_from_slice(&sn.to_be_bytes());
+        rsp[28..32].copy_from_slice(&1u32.to_be_bytes());
+        rsp[32..36].copy_from_slice(&128u32.to_be_bytes());
+        let mut frame = rsp.to_vec();
+        frame.extend_from_slice(data);
+        frame.resize(frame.len().next_multiple_of(4), 0);
+        peer.write_all(&frame).await?;
+        Ok(())
+    }
+
+    for case in [
+        "valid",
+        "wrong name",
+        "wrong proof",
+        "missing",
+        "duplicate",
+        "downgrade",
+    ] {
+        let mut cfg = Config::load_from_file("tests/configs/lio/mutual.yaml")?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        cfg.login.transport.target_address = listener.local_addr()?.to_string();
+        let pool = Pool::new(&cfg);
+        let conn =
+            ClientConnection::connect(cfg.clone(), pool.cancel_token().child_token())
+                .await?;
+        let (mut peer, _) = listener.accept().await?;
+        let login = pool.login_and_insert(
+            Arc::from(cfg.login.identity.target_name.as_str()),
+            ISID,
+            Cid::ZERO,
+            conn.clone(),
+        );
+        let target = async {
+            let (req, security) = receive(&mut peer).await?;
+            assert!(security.split(|b| *b == 0).any(|s| s == b"AuthMethod=CHAP"));
+            if case == "downgrade" {
+                return reply(&mut peer, req, 0, 0, b"AuthMethod=None\0").await;
+            }
+            reply(&mut peer, req, 0, 0, b"AuthMethod=CHAP\0").await?;
+            let (req, algorithm) = receive(&mut peer).await?;
+            assert_eq!(algorithm, b"CHAP_A=5\0");
+            reply(
+                &mut peer,
+                req,
+                0,
+                1,
+                b"CHAP_A=5\0CHAP_I=123\0CHAP_C=0bAQIDBA==\0",
+            )
+            .await?;
+            let (req, answer) = receive(&mut peer).await?;
+            let (id, challenge) = parse_chap_challenge_tlv(&answer)?;
+            assert_eq!(challenge.len(), 32);
+            let expected = calc_chap_r_hex(123, b"secretpass", &[1, 2, 3, 4]);
+            let text = std::str::from_utf8(&answer)?;
+            assert!(text.contains(&format!("CHAP_R={expected}\0")));
+            assert!(text.contains("CHAP_N=testuser\0"));
+            let proof =
+                calc_chap_r_hex(id, b"targetsecret1234", &challenge).to_lowercase();
+            let response = match case {
+                "wrong name" => format!("CHAP_N=other\0CHAP_R={proof}\0"),
+                "wrong proof" => format!("CHAP_N=testtarget\0CHAP_R={expected}\0"),
+                "missing" => String::new(),
+                "duplicate" => {
+                    format!("CHAP_N=testtarget\0CHAP_R={proof}\0CHAP_R={proof}\0")
+                },
+                _ => format!("CHAP_N=testtarget\0CHAP_R={proof}\0"),
+            };
+            reply(&mut peer, req, 0x81, 2, response.as_bytes()).await?;
+            if case == "valid" {
+                let (req, _) = receive(&mut peer).await?;
+                assert_eq!(req[1], 0x87);
+                reply(&mut peer, req, 0x87, 3, &login_keys_operational(&cfg)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, exchange) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, target)
+        })
+        .await?;
+        exchange?;
+        if case == "valid" {
+            assert_eq!(result?, Tsih::new(1));
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert!(pool.sessions.is_empty());
+            assert!(conn.is_poisoned());
+            assert_eq!(
+                timeout(Duration::from_secs(1), peer.read(&mut [0])).await??,
+                0
+            );
+        }
+        pool.cancel_token().cancel();
+    }
+    Ok(())
+}

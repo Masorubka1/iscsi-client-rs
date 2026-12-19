@@ -227,6 +227,9 @@ jobs:
           - mode: chap
             config: tests/configs/lio/chap.yaml
             host_port: 3262
+          - mode: mutual
+            config: tests/configs/lio/mutual.yaml
+            host_port: 3264
           - mode: crc
             config: tests/configs/lio/crc.yaml
             host_port: 3263
@@ -276,6 +279,9 @@ jobs:
         run: |
           chmod +x ci-artifacts/integration-tests
           ./ci-artifacts/integration-tests --nocapture --test-threads=1
+          if [ "${{ matrix.mode }}" = mutual ]; then
+            ./ci-artifacts/integration-tests --ignored --exact integration_tests::check_tur::logical_unit_reset
+          fi
 
       - name: Stop LIO VM
         if: always()

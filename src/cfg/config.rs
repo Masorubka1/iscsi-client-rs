@@ -87,15 +87,49 @@ pub enum AuthConfig {
     None,
     #[serde(rename = "CHAP")]
     Chap(ChapConfig),
+    /// Require the target to authenticate before operational negotiation.
+    #[serde(rename = "MutualCHAP")]
+    MutualChap {
+        initiator: ChapConfig,
+        target: ChapConfig,
+    },
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+impl AuthConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Self::MutualChap { initiator, target } = self {
+            for credentials in [initiator, target] {
+                ensure!(
+                    !credentials.username.is_empty()
+                        && !credentials.username.contains('\0'),
+                    "invalid mutual CHAP username"
+                );
+                ensure!(!credentials.secret.is_empty(), "empty mutual CHAP secret");
+            }
+            ensure!(
+                initiator.secret != target.secret,
+                "mutual CHAP requires distinct secrets"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
 /// CHAP credentials used during challenge-response authentication.
 pub struct ChapConfig {
     /// Username advertised via CHAP_N.
     pub username: String,
     /// Shared secret used to generate CHAP_R.
     pub secret: String,
+}
+
+impl std::fmt::Debug for ChapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChapConfig")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -236,6 +270,7 @@ impl Config {
 
     /// Validates invariants and normalizes derived fields.
     pub fn validate_and_normalize(&mut self) -> Result<()> {
+        self.login.auth.validate()?;
         // Discovery sessions always use MaxConnections=1 and ERL=0.
         if self.login.identity.session_type.is_discovery() {
             if self.login.limits.max_connections != 1 {
@@ -337,6 +372,7 @@ pub fn login_keys_security(cfg: &Config) -> Vec<u8> {
             "AuthMethod",
             Some(match cfg.login.auth {
                 AuthConfig::None => "None".to_string(),
+                AuthConfig::MutualChap { .. } => "CHAP".to_string(),
                 AuthConfig::Chap(_) => "CHAP,None".to_string(),
             }),
         ),

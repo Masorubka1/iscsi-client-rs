@@ -103,6 +103,15 @@ impl ClientConnection {
         Ok(conn)
     }
 
+    /// Acquire before allocating CmdSN and hold through registration of the
+    /// sent command.
+    pub(crate) async fn begin_submission(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let session = self.session_ref.get()?.session.upgrade()?;
+        Some(session.submission.clone().read_owned().await)
+    }
+
     pub(crate) fn bind_session(&self, session: Weak<Session>, cid: Cid) {
         let _ = self.session_ref.set(SessionRef { session, cid });
     }

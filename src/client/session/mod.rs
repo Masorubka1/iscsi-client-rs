@@ -55,6 +55,9 @@ pub struct Session {
     /// Map of connection ID to connection objects within this session
     pub conns: DashMap<Cid, Arc<Connection>>,
 
+    /// Serialize resets against command submission, never against Data-Out or
+    /// response reads.
+    pub(super) submission: Arc<tokio::sync::RwLock<()>>,
     /// CmdSN generator for numbered commands (incremented on every
     /// non-immediate command). Ensures proper command ordering.
     pub(super) cmd_sn: Arc<AtomicU32>,

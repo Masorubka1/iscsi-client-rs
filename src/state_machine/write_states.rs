@@ -146,6 +146,7 @@ impl Start {
         first_burst: usize,
     ) -> Result<()> {
         let imm_len = first_burst.min(ctx.peer_mrdsl());
+        let _submission = ctx.conn.begin_submission().await;
         let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
         let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
         ctx.total_bytes = ctx.payload.len();

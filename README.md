@@ -10,7 +10,7 @@ Pure-Rust iSCSI initiator library for TCP targets. It builds/parses PDUs, perfor
 
 ## What is here
 
-* Login: plain and CHAP
+* Plain login, CHAP and Mutual CHAP
 * Pool-based session/connection management
 * State machines for login, NOP, READ, WRITE, TUR, MODE SENSE, REPORT LUNS, REQUEST SENSE, INQUIRY, logout
 * CRC32C header/data digests
@@ -131,6 +131,42 @@ task pending. After `FunctionComplete`, an outstanding waiter returns
 the original future only releases its local registration. It does not send
 ABORT TASK.
 
+## Logical unit reset
+
+```rust
+let result = pool.session(tsih)?.logical_unit_reset(cid, lun).await?;
+```
+
+**A reset can interrupt I/O from every initiator using the LU.** The client
+pauses new SCSI command submissions in the issuing session while the reset is
+pending. Keep polling existing commands so writes can service R2Ts. On
+`FunctionComplete`, pending commands for the selected LUN across all CIDs
+in that session return `client::TaskAborted` unless a final reply was already
+queued. A target refusal leaves the commands pending. The client never retries
+the reset automatically.
+
+## Mutual CHAP
+
+Set `login.auth` as shown below. Replace both example secrets with distinct
+credentials configured on the target. The target must return its configured
+name and a valid response to a fresh challenge before operational negotiation.
+
+```yaml
+login:
+  auth:
+    AuthMethod: MutualCHAP
+    initiator:
+      username: initiator-user
+      secret: replace-initiator-secret
+    target:
+      username: target-user
+      secret: replace-target-secret
+```
+
+See [the LIO test configuration](tests/configs/lio/mutual.yaml) for a full
+example. Existing one-way CHAP configurations continue to use `AuthMethod: CHAP`
+with `username` and `secret` directly under `auth`.
+
 ## Concurrency
 
 Parallel I/O is just parallel `execute_with_ctx` calls. The pool wires sequence numbers and per-request routing.
@@ -201,15 +237,15 @@ Done:
 * SendTargets discovery
 * REPORT LUNS, INQUIRY VPD, MODE SENSE
 * MC/S and basic connection recovery
+* Mutual CHAP
+* LOGICAL UNIT RESET and coordinated task cleanup across connections
 * Explicit ABORT TASK for pending READ, WRITE and TEST UNIT READY commands
 * UNMAP with multiple ranges and WRITE SAME(10/16) with a single pattern block
 
 Next:
 
 * ERL1/ERL2 and SNACKs
-* Mutual CHAP
 * TLS/TCP when target supports it
-* LOGICAL UNIT RESET and coordinated task cleanup across connections
 * Fuzzing and benchmarks
 
 ## Contributing
