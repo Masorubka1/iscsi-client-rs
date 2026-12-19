@@ -130,7 +130,7 @@ jobs:
         run: bash ci/bench.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: iscsi-bench-${{ github.sha }}
+          name: iscsi-bench-tgt-plain-${{ github.sha }}
           path: target/iscsi-bench.csv
           if-no-files-found: error
           retention-days: 30
@@ -191,12 +191,19 @@ jobs:
           cp "$BIN_PATH" ci-artifacts/integration-tests
           chmod +x ci-artifacts/integration-tests
 
-      - name: Upload integration test binary
+      - name: Build release benchmark for the disposable VMs
+        run: |
+          cargo bench --locked --offline --bench io --no-run --message-format=json > ci-artifacts/bench.json
+          bin=$(jq -er 'select(.reason=="compiler-artifact" and .target.kind==["bench"] and .target.name=="io" and .executable!=null) | .executable' ci-artifacts/bench.json)
+          cp "$bin" ci-artifacts/iscsi-bench
+
+      - name: Upload integration test and benchmark binaries
         uses: actions/upload-artifact@v7
         with:
           name: integration-test-bin
           path: |
             ci-artifacts/integration-tests
+            ci-artifacts/iscsi-bench
             ci-artifacts/integration-build.json
           if-no-files-found: error
 
@@ -325,6 +332,23 @@ jobs:
             ./ci-artifacts/integration-tests --ignored --exact integration_tests::check_tur::logical_unit_reset
           fi
 
+      - name: Measure verified I/O on the disposable VM
+        if: matrix.mode == 'plain' || matrix.mode == 'crc' || matrix.mode == 'erl1'
+        env:
+          ISCSI_BENCH_PROFILE: lio-${{ matrix.mode }}
+          ISCSI_BENCH_DISPOSABLE_PORT: ${{ matrix.host_port }}
+        run: |
+          chmod +x ci-artifacts/iscsi-bench
+          ./ci-artifacts/iscsi-bench
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.mode == 'plain' || matrix.mode == 'crc' || matrix.mode == 'erl1'
+        with:
+          name: iscsi-bench-lio-${{ matrix.mode }}-${{ github.sha }}
+          path: target/iscsi-bench.csv
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Stop LIO VM
         if: always()
         run: bash ci/lio/stop-qemu.sh
@@ -379,6 +403,21 @@ jobs:
         run: |
           chmod +x ci-artifacts/integration-tests
           ./ci-artifacts/integration-tests --nocapture --test-threads=1
+
+      - name: Measure verified I/O on the disposable VM
+        env:
+          ISCSI_BENCH_PROFILE: truenas-plain
+          ISCSI_BENCH_DISPOSABLE_PORT: '3264'
+        run: |
+          chmod +x ci-artifacts/iscsi-bench
+          ./ci-artifacts/iscsi-bench
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iscsi-bench-truenas-plain-${{ github.sha }}
+          path: target/iscsi-bench.csv
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Stop TrueNAS VM
         if: always()
