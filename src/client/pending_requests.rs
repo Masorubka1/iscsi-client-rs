@@ -62,15 +62,19 @@ impl PendingRequests {
             .map(|entry| entry.clone())
             .ok_or_else(|| anyhow!("no pending sender channel for itt={itt}"))?;
 
-        sender
-            .send(pdu)
+        let permit = sender
+            .reserve()
             .await
             .map_err(|_| anyhow!("response receiver dropped for itt={itt}"))?;
 
         if is_final {
-            self.senders.remove(&itt);
+            // Publishing the response can wake the next login step immediately.
+            // Retire only this channel before that step reuses the same ITT.
+            self.senders
+                .remove_if(&itt, |_, tx| tx.same_channel(&sender));
         }
 
+        permit.send(pdu);
         Ok(())
     }
 
