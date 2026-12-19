@@ -78,17 +78,16 @@ pool.execute_with_ctx(tsih, cid, move |env| {
 
 ```rust
 use iscsi_client_rs::{
-    control_block::read::build_read10,
+    scsi_cdb::Read10,
     state_machine::read_states::ReadCtx,
 };
 
 let lun = 1u64 << 48;
-let blocks = 64u32;
+let blocks = 64u16;
 let block_size = 4096u32;
-let read_len = blocks * block_size;
+let read_len = u32::from(blocks) * block_size;
 
-let mut cdb = [0u8; 16];
-build_read10(&mut cdb, 0, blocks, 0, 0);
+let cdb = Read10::new(0, blocks).build();
 
 let out = pool.execute_with_ctx(tsih, cid, move |env| {
     ReadCtx::from_execute_env(env, lun, read_len, cdb)
@@ -100,17 +99,16 @@ let _data = out.data;
 
 ```rust
 use iscsi_client_rs::{
-    control_block::write::build_write10,
+    scsi_cdb::Write10,
     state_machine::write_states::WriteCtx,
 };
 
 let lun = 1u64 << 48;
-let blocks = 64u32;
+let blocks = 64u16;
 let block_size = 4096u32;
-let mut payload = vec![0u8; (blocks * block_size) as usize];
+let mut payload = vec![0u8; (u32::from(blocks) * block_size) as usize];
 
-let mut cdb = [0u8; 16];
-build_write10(&mut cdb, 0, blocks, 0, 0);
+let cdb = Write10::new(0, blocks).build();
 
 pool.execute_with_ctx(tsih, cid, move |env| {
     WriteCtx::from_execute_env(env, lun, cdb, payload)

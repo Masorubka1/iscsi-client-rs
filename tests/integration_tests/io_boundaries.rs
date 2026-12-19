@@ -7,12 +7,11 @@ use anyhow::{Context, Result};
 use iscsi_client_rs::{
     cfg::logger::init_logger,
     client::pool_sessions::Pool,
-    control_block::{
-        read::build_read10,
-        read_capacity::{build_read_capacity10, parse_read_capacity10_zerocopy},
-        write::build_write10,
-    },
     models::identifiers::Cid,
+    scsi_cdb::{
+        Read10, ReadCapacity10, Write10,
+        responses::read_capacity::parse_read_capacity10_zerocopy,
+    },
     state_machine::{read_states::ReadCtx, tur_states::TurCtx, write_states::WriteCtx},
 };
 use serial_test::serial;
@@ -44,8 +43,7 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
 
     let capacity = pool
         .execute_with_ctx(tsih, Cid::ZERO, |env| {
-            let mut cdb = [0u8; 16];
-            build_read_capacity10(&mut cdb, 0, false, 0);
+            let cdb = ReadCapacity10::new().build();
             ReadCtx::from_execute_env(env, lun, 8, cdb)
         })
         .await?;
@@ -76,8 +74,7 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
             .collect::<Vec<_>>();
 
         pool.execute_with_ctx(tsih, Cid::ZERO, |env| {
-            let mut cdb = [0u8; 16];
-            build_write10(&mut cdb, lba, blocks as u16, 0, 0);
+            let cdb = Write10::new(lba, blocks as u16).build();
             WriteCtx::from_execute_env(env, lun, cdb, payload.clone())
         })
         .await
@@ -85,8 +82,7 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
 
         let read = pool
             .execute_with_ctx(tsih, Cid::ZERO, |env| {
-                let mut cdb = [0u8; 16];
-                build_read10(&mut cdb, lba, blocks as u16, 0, 0);
+                let cdb = Read10::new(lba, blocks as u16).build();
                 ReadCtx::from_execute_env(env, lun, byte_len as u32, cdb)
             })
             .await
@@ -124,8 +120,7 @@ async fn read_larger_than_negotiated_max_burst() -> Result<()> {
 
     let capacity = pool
         .execute_with_ctx(tsih, Cid::ZERO, |env| {
-            let mut cdb = [0; 16];
-            build_read_capacity10(&mut cdb, 0, false, 0);
+            let cdb = ReadCapacity10::new().build();
             ReadCtx::from_execute_env(env, lun, 8, cdb)
         })
         .await
@@ -149,8 +144,7 @@ async fn read_larger_than_negotiated_max_burst() -> Result<()> {
     // sequence boundaries depend on the target; size alone does not assert F.
     let result = pool
         .execute_with_ctx(tsih, Cid::ZERO, |env| {
-            let mut cdb = [0; 16];
-            build_read10(&mut cdb, 0, blocks, 0, 0);
+            let cdb = Read10::new(0, blocks).build();
             ReadCtx::from_execute_env(env, lun, byte_len, cdb)
         })
         .await;

@@ -11,8 +11,10 @@ mod sync;
 pub mod cfg;
 /// Manages client connections, sessions, and the session pool.
 pub mod client;
-/// Implements various SCSI commands (control blocks).
-pub mod control_block;
+/// Typed SCSI commands and response parsers.
+pub use scsi_cdb;
+/// Original buffer-based SCSI API.
+pub use scsi_cdb::compat as control_block;
 #[cfg(test)]
 mod internal_tests;
 /// Defines the data structures for iSCSI PDUs and SCSI commands.

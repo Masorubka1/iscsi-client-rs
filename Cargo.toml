@@ -32,6 +32,7 @@ path = "tests/_loom_entry.rs"
 loom = "0.7.3"
 
 [dependencies]
+scsi-cdb = { version = "0.1.0", path = "scsi-cdb" }
 tokio = { version = "1.52.3", features = ["full"] }
 serde = { version = "1.0.228", features = ["derive", "serde_derive"] }
 crc32c = "0.6.8"
@@ -70,7 +71,7 @@ profiling = { version = "1.0.18", optional = true, features = ["profile-with-puf
 profiling-puffin = ["dep:profiling"]
 
 [workspace]
-members = ["."]
+members = [".", "scsi-cdb"]
 
 [lints]
 workspace = true

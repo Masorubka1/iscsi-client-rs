@@ -7,64 +7,6 @@ use zerocopy::{
     byteorder::{BigEndian, U32, U64},
 };
 
-/// Build a padded 16-byte **SCSI READ CAPACITY(10)** CDB (opcode 0x25).
-///
-/// Parameters:
-/// - `cdb`     : output buffer (zeroed; first 10 bytes used, kept as 16 for
-///   iSCSI alignment)
-/// - `lba`     : 32-bit LBA hint (meaningful only when `pmi` = true; else set
-///   0)
-/// - `pmi`     : Partial Medium Indicator (true => return info for `lba`)
-/// - `control` : CONTROL byte
-///
-/// Notes:
-/// - With `pmi = false`, targets return the **maximum LBA** (last logical
-///   block) and the **logical block length** (8-byte response).
-/// - If the device is larger than 2 TB, the Max LBA will be `0xFFFF_FFFF`,
-///   which is a hint to issue **READ CAPACITY(16)** instead.
-#[inline]
-pub fn build_read_capacity10(cdb: &mut [u8; 16], lba: u32, pmi: bool, control: u8) {
-    cdb.fill(0);
-    cdb[0] = 0x25; // READ CAPACITY(10)
-    cdb[1] = 0x00; // obsolete/reserved in SBC; keep zero
-    cdb[2..6].copy_from_slice(&lba.to_be_bytes()); // only used if PMI=1
-    // bytes 6..7 reserved (kept 0)
-    cdb[8] = if pmi { 0x01 } else { 0x00 }; // PMI bit (bit 0)
-    cdb[9] = control;
-}
-
-/// Build a 16-byte **SCSI READ CAPACITY(16)** CDB via SERVICE ACTION IN(16)
-/// (opcode 0x9E, SA=0x10).
-///
-/// Parameters:
-/// - `cdb`       : output buffer (zeroed)
-/// - `lba`       : 64-bit LBA hint (meaningful only when `pmi` = true; else set
-///   0)
-/// - `pmi`       : Partial Medium Indicator (true => return info for/after
-///   `lba`)
-/// - `alloc_len` : Allocation length for the parameter data (big-endian). Use
-///   **32** to get full data.
-/// - `control`   : CONTROL byte
-///
-/// Typical use:
-/// - For full device capacity: `lba = 0`, `pmi = false`, `alloc_len = 32`.
-#[inline]
-pub fn build_read_capacity16(
-    cdb: &mut [u8; 16],
-    lba: u64,
-    pmi: bool,
-    alloc_len: u32,
-    control: u8,
-) {
-    cdb.fill(0);
-    cdb[0] = 0x9E; // SERVICE ACTION IN(16)
-    cdb[1] = 0x10; // Service Action = READ CAPACITY(16)
-    cdb[2..10].copy_from_slice(&lba.to_be_bytes()); // only used if PMI=1
-    cdb[10..14].copy_from_slice(&alloc_len.to_be_bytes()); // recommended 32
-    cdb[14] = if pmi { 0x01 } else { 0x00 }; // PMI bit (bit 0)
-    cdb[15] = control;
-}
-
 /// Raw 8-byte parameter data returned by READ CAPACITY(10) command
 ///
 /// Contains the basic capacity information for a SCSI block device.

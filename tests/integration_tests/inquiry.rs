@@ -11,13 +11,12 @@ use anyhow::{Context, Result};
 use iscsi_client_rs::{
     cfg::{config::Config, logger::init_logger},
     client::pool_sessions::Pool,
-    control_block::{
-        inquiry::{
-            VpdPage, fill_inquiry_standard_simple, fill_inquiry_vpd_simple,
+    scsi_cdb::{
+        Inquiry, RequestSense, VpdPage,
+        responses::inquiry::{
             parse_inquiry_standard, parse_vpd_device_id, parse_vpd_supported_pages,
             parse_vpd_unit_serial,
         },
-        request_sense::fill_request_sense_simple,
     },
     state_machine::{read_states::ReadCtx, tur_states::TurCtx},
 };
@@ -55,8 +54,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
     // === Step 2: REQUEST SENSE (8 bytes header)
     let s8 = pool
         .execute_with_ctx(tsih, cid, |env| {
-            let mut cdb = [0u8; 16];
-            fill_request_sense_simple(&mut cdb, 8);
+            let cdb = RequestSense::new(8).build();
             ReadCtx::from_execute_env(env, lun, 8, cdb)
         })
         .await
@@ -69,8 +67,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
     // === Step 3: REQUEST SENSE (full)
     let _sfull = pool
         .execute_with_ctx(tsih, cid, |env| {
-            let mut cdb = [0u8; 16];
-            fill_request_sense_simple(&mut cdb, total_sense as u8);
+            let cdb = RequestSense::new(total_sense as u8).build();
             ReadCtx::from_execute_env(env, lun, total_sense as u32, cdb)
         })
         .await
@@ -85,8 +82,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
     // === Step 5: Standard INQUIRY — 36 bytes
     let inq = pool
         .execute_with_ctx(tsih, cid, |env| {
-            let mut cdb = [0u8; 16];
-            fill_inquiry_standard_simple(&mut cdb, 36);
+            let cdb = Inquiry::standard(36).build();
             ReadCtx::from_execute_env(env, lun, 36, cdb)
         })
         .await
@@ -103,8 +99,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
     // 6a) header-only (4 bytes)
     let vpd00_hdr = pool
         .execute_with_ctx(tsih, cid, |env| {
-            let mut cdb = [0u8; 16];
-            fill_inquiry_vpd_simple(&mut cdb, VpdPage::SupportedPages, 4);
+            let cdb = Inquiry::vpd(VpdPage::SupportedPages, 4).build();
             ReadCtx::from_execute_env(env, lun, 4, cdb)
         })
         .await
@@ -117,8 +112,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
     // 6b) full page
     let vpd00 = pool
         .execute_with_ctx(tsih, cid, |env| {
-            let mut cdb = [0u8; 16];
-            fill_inquiry_vpd_simple(&mut cdb, VpdPage::SupportedPages, total_vpd00 as u8);
+            let cdb = Inquiry::vpd(VpdPage::SupportedPages, total_vpd00 as u16).build();
             ReadCtx::from_execute_env(env, lun, total_vpd00 as u32, cdb)
         })
         .await
@@ -133,8 +127,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
         // header
         let hdr = pool
             .execute_with_ctx(tsih, cid, |env| {
-                let mut cdb = [0u8; 16];
-                fill_inquiry_vpd_simple(&mut cdb, VpdPage::UnitSerial, 4);
+                let cdb = Inquiry::vpd(VpdPage::UnitSerial, 4).build();
                 ReadCtx::from_execute_env(env, lun, 4, cdb)
             })
             .await
@@ -146,8 +139,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
         // full
         let page = pool
             .execute_with_ctx(tsih, cid, |env| {
-                let mut cdb = [0u8; 16];
-                fill_inquiry_vpd_simple(&mut cdb, VpdPage::UnitSerial, total as u8);
+                let cdb = Inquiry::vpd(VpdPage::UnitSerial, total as u16).build();
                 ReadCtx::from_execute_env(env, lun, total as u32, cdb)
             })
             .await
@@ -162,8 +154,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
         // header
         let hdr = pool
             .execute_with_ctx(tsih, cid, |env| {
-                let mut cdb = [0u8; 16];
-                fill_inquiry_vpd_simple(&mut cdb, VpdPage::DeviceId, 4);
+                let cdb = Inquiry::vpd(VpdPage::DeviceId, 4).build();
                 ReadCtx::from_execute_env(env, lun, 4, cdb)
             })
             .await
@@ -175,8 +166,7 @@ async fn login_tur_sense_inquiry_vpd() -> Result<()> {
         // full
         let page = pool
             .execute_with_ctx(tsih, cid, |env| {
-                let mut cdb = [0u8; 16];
-                fill_inquiry_vpd_simple(&mut cdb, VpdPage::DeviceId, total as u8);
+                let cdb = Inquiry::vpd(VpdPage::DeviceId, total as u16).build();
                 ReadCtx::from_execute_env(env, lun, total as u32, cdb)
             })
             .await
