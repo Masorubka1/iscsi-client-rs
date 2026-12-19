@@ -40,7 +40,10 @@ write_files:
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set attribute demo_mode_write_protect=0
       fi
 
-      if [ "$(cat /etc/lio-test-mode)" = crc ]; then
+      if [ "$mode" = erl1 ]; then
+        targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set attribute default_erl=1
+      fi
+      if [ "$mode" = crc ] || [ "$mode" = erl1 ]; then
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set parameter HeaderDigest=CRC32C
         targetcli /iscsi/iqn.2025-08.com.example:disk0/tpg1 set parameter DataDigest=CRC32C
       fi

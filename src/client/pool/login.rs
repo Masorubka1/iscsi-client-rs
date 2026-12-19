@@ -68,6 +68,7 @@ impl Pool {
             .entry(tsih)
             .or_insert_with(|| {
                 Arc::new(Session {
+                    erl1: conn.erl1(),
                     tsih,
                     isid,
                     target_name,

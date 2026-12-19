@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
+pub mod async_message;
 /// Defines the structures for SCSI Command PDUs.
 pub mod command;
 /// Defines common structures and traits for iSCSI models.
@@ -27,6 +28,7 @@ pub mod parse;
 pub mod ready_2_transfer;
 /// Defines the structure for Reject PDUs.
 pub mod reject;
+pub mod snack;
 pub mod task_management;
 /// Defines the structures for Text PDUs.
 pub mod text;

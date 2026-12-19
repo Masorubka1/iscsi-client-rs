@@ -43,6 +43,8 @@ pub struct Connection {
 /// redundancy.
 #[derive(Debug)]
 pub struct Session {
+    /// Negotiated by the leading connection and inherited by every CID.
+    pub(super) erl1: bool,
     /// Target Session Identifying Handle - assigned by target during login
     /// Handle assigned by the target to this session.
     pub tsih: Tsih,

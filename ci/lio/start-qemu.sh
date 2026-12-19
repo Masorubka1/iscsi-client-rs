@@ -30,7 +30,7 @@ case "${QEMU_ACCEL}" in
 esac
 
 case "${TEST_MODE}" in
-  plain|chap|mutual|crc) ;;
+  plain|chap|mutual|crc|erl1) ;;
   *)
     echo "unsupported LIO test mode: ${TEST_MODE}" >&2
     exit 2

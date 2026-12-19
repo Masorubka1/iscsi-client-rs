@@ -3,6 +3,8 @@
 
 //! This module defines the state machine for the iSCSI SCSI Read command.
 
+mod recovery;
+
 use std::{
     marker::PhantomData,
     sync::{
@@ -121,6 +123,17 @@ impl<'a> ReadCtx<'a> {
     /// status. F alone ends a data sequence, so further Data-In PDUs may
     /// follow.
     pub fn apply_datain_append(&mut self, pdu: &PduResponse<ScsiDataIn>) -> Result<bool> {
+        let done = self.append_data(pdu)?;
+        if done {
+            self.conn.complete_status(
+                &self.exp_stat_sn,
+                pdu.header_view()?.stat_sn_or_rsvd.get(),
+            );
+        }
+        Ok(done)
+    }
+
+    fn append_data(&mut self, pdu: &PduResponse<ScsiDataIn>) -> Result<bool> {
         let h = pdu.header_view()?;
 
         let off = h.buffer_offset.get() as usize;
@@ -139,8 +152,6 @@ impl<'a> ReadCtx<'a> {
         }
 
         if h.get_status_bit() {
-            self.exp_stat_sn
-                .store(h.stat_sn_or_rsvd.get().wrapping_add(1), Ordering::SeqCst);
             self.rt.status_in_datain = h.scsi_status();
             self.rt.residual_in_datain = Some(h.residual_effective());
         }
@@ -192,12 +203,8 @@ impl Finish {
         ctx: &mut ReadCtx<'_>,
         io: &mut Exchange,
     ) -> Result<(ScsiStatus, u32, Option<Vec<u8>>)> {
-        if let Some(ScsiStatus::Good) = ctx.rt.status_in_datain {
-            return Ok((
-                ScsiStatus::Good,
-                ctx.rt.residual_in_datain.unwrap_or_default(),
-                None,
-            ));
+        if let Some(status) = ctx.rt.status_in_datain.clone() {
+            return Ok((status, ctx.rt.residual_in_datain.unwrap_or_default(), None));
         }
 
         if ctx.last_response.is_none() {
@@ -208,13 +215,17 @@ impl Finish {
             .as_ref()
             .context("missing READ response")?;
         let h = lr.header_view()?;
+        ctx.conn.complete_status(&ctx.exp_stat_sn, h.stat_sn.get());
 
+        anyhow::ensure!(
+            h.response.raw() == 0,
+            "READ failed: response={:?}",
+            h.response
+        );
         let status = h
             .status
             .decode()
             .map_err(|e| anyhow!("SCSI status decode: {e}"))?;
-        ctx.exp_stat_sn
-            .store(h.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
 
         let data = lr.data()?;
 
@@ -268,6 +279,12 @@ impl StateMachine<ReadCtx<'_>, ReadStepOut> for Start {
 
 impl StateMachine<ReadCtx<'_>, ReadStepOut> for ReadWait {
     async fn step(&self, ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> ReadStepOut {
+        if ctx.conn.erl1() {
+            recovery::receive(ctx, io)
+                .await
+                .inspect_err(|error| ctx.conn.transfer_error(error))?;
+            return Ok(Transition::Next(ReadStates::Finish(Finish)));
+        }
         match Self::recv_any(io)
             .await
             .context("unexpected PDU while read")?
@@ -343,6 +360,7 @@ impl<'ctx> StateMachineCtx<ReadCtx<'ctx>, ReadOutcome> for ReadCtx<'ctx> {
     async fn execute(&mut self, _cancel: &CancellationToken) -> Result<ReadOutcome> {
         debug!("Loop Read");
 
+        self.conn.track_status(&self.exp_stat_sn);
         let initial = self.state.take().context("state must be set ReadCtx")?;
         run(self, initial).await?;
         Ok(ReadOutcome {

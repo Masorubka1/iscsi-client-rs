@@ -94,9 +94,7 @@ impl Session {
         let mut bhs = response.header_buf;
         let header = TaskManagementResponse::from_bhs_bytes(&mut bhs)?;
         let code = header.response_code()?;
-        connection
-            .exp_stat_sn
-            .store(header.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+        conn.complete_status(&connection.exp_stat_sn, header.stat_sn.get());
         Ok(code)
     }
 }

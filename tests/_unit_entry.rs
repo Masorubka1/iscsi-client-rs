@@ -51,6 +51,7 @@ mod unit_tests {
     pub mod test_client_transport;
     pub mod test_config;
     pub mod test_discovery;
+    pub mod test_erl1;
     pub mod test_login;
     pub mod test_nop;
     pub mod test_pool_sessions;

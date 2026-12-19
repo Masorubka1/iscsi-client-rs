@@ -45,7 +45,7 @@ pub enum Opcode {
     TextReq = 0x04,
     ScsiDataOut = 0x05,
     LogoutReq = 0x06,
-    /* 0x07–0x1F reserved */
+    SnackReq = 0x10,
     NopIn = 0x20,
     ScsiCommandResp = 0x21,
     ScsiTaskMgmtResp = 0x22,
@@ -54,7 +54,7 @@ pub enum Opcode {
     ScsiDataIn = 0x25,
     LogoutResp = 0x26,
     ReadyToTransfer = 0x31,
-    /* 0x27–0x3E reserved */
+    AsyncMessage = 0x32,
     Reject = 0x3F,
 }
 
@@ -69,6 +69,7 @@ impl Opcode {
             0x04 => Self::TextReq,
             0x05 => Self::ScsiDataOut,
             0x06 => Self::LogoutReq,
+            0x10 => Self::SnackReq,
             0x20 => Self::NopIn,
             0x21 => Self::ScsiCommandResp,
             0x22 => Self::ScsiTaskMgmtResp,
@@ -77,6 +78,7 @@ impl Opcode {
             0x25 => Self::ScsiDataIn,
             0x26 => Self::LogoutResp,
             0x31 => Self::ReadyToTransfer,
+            0x32 => Self::AsyncMessage,
             0x3F => Self::Reject,
             _ => return None,
         })

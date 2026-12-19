@@ -135,8 +135,7 @@ impl StateMachine<TurCtx<'_>, TurStepOut> for Wait {
         let rsp = io.recv::<ScsiCommandResponse>().await?;
         let hv = rsp.header_view()?;
 
-        ctx.exp_stat_sn
-            .store(hv.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+        ctx.conn.complete_status(&ctx.exp_stat_sn, hv.stat_sn.get());
 
         let scsi_status = hv.status.decode()?;
         if scsi_status != ScsiStatus::Good {
@@ -174,6 +173,7 @@ impl<'ctx> StateMachineCtx<TurCtx<'ctx>, PduResponse<ScsiCommandResponse>>
     ) -> Result<PduResponse<ScsiCommandResponse>> {
         debug!("Loop TUR");
 
+        self.conn.track_status(&self.exp_stat_sn);
         let initial = self.state.take().context("state must be set TurCtx")?;
         run(self, initial).await?;
         self.last_response.take().context("no last response in ctx")

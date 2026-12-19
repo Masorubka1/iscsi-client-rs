@@ -28,12 +28,49 @@ impl ClientConnection {
     ) -> Result<(PduResponse<T>, Bytes)> {
         #[cfg(feature = "profiling-puffin")]
         profiling::function_scope!();
-        self.ensure_active()?;
-
+        let receive = async {
+            if self.recovery.get().is_none()
+                || self.session_ref.get().is_none()
+                || self.stop_writes.is_cancelled()
+            {
+                return pending.recv().await;
+            }
+            let wait = self.cfg.runtime.timeout_connection / 2;
+            if let Ok(result) = tokio::time::timeout(wait, pending.recv()).await {
+                return result;
+            }
+            if let Err(error) = self.probe_status().await {
+                self.poison(format!("status probe failed: {error}"));
+                return Err(error);
+            }
+            match tokio::time::timeout(
+                self.cfg.runtime.timeout_connection,
+                pending.recv(),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.poison("ERL1 response timeout after status probe");
+                    bail!("ERL1 response timeout after status probe")
+                },
+            }
+        };
+        let failure = || {
+            self.failure
+                .get()
+                .map(String::as_str)
+                .unwrap_or("connection cancelled")
+        };
         let RawPdu { header, payload } = tokio::select! {
             biased;
-            response = pending.recv() => response?,
-            _ = self.cancel.cancelled() => bail!("cancelled"),
+            response = receive => match response {
+                Err(error) if self.is_poisoned() && !error.is::<crate::client::TaskAborted>() => {
+                    bail!("{}", failure())
+                }
+                response => response?,
+            },
+            _ = self.cancel.cancelled() => bail!("{}", failure()),
         };
 
         Ok((
@@ -51,6 +88,9 @@ impl ClientConnection {
         #[cfg(feature = "profiling-puffin")]
         profiling::function_scope!();
         let (mut pdu, data) = self.read_response_raw(pending).await?;
+        if pdu.header_buf[0] == 0x3f {
+            bail!("target rejected PDU, reason {:#04x}", pdu.header_buf[2]);
+        }
         if let Err(error) = pdu.parse_with_buff(&data) {
             self.poison(format!("invalid response PDU: {error}"));
             return Err(error);
@@ -68,11 +108,17 @@ impl ClientConnection {
             #[cfg(feature = "profiling-puffin")]
             profiling::finish_frame!();
             self.ensure_active()?;
+            let mut incoming = self.transport.read_pdu(&mut scratch).await?;
+            if self.recovery.get().is_some()
+                && !self.recover_incoming(&mut incoming).await?
+            {
+                continue;
+            }
             let IncomingPdu {
                 itt,
                 unsolicited_nop,
                 pdu,
-            } = self.transport.read_pdu(&mut scratch).await?;
+            } = incoming;
             if unsolicited_nop
                 && self.try_handle_unsolicited_nop_in(pdu.header, &pdu.payload)
             {

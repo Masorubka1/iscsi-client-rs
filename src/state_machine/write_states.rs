@@ -3,6 +3,8 @@
 
 //! This module defines the state machine for the iSCSI SCSI Write command.
 
+mod recovery;
+
 use std::{
     marker::PhantomData,
     sync::{
@@ -144,10 +146,21 @@ impl Start {
         ctx: &mut WriteCtx<'_>,
         io: &mut Exchange,
         first_burst: usize,
-    ) -> Result<()> {
-        let imm_len = first_burst.min(ctx.peer_mrdsl());
+    ) -> Result<u32> {
         let _submission = ctx.conn.begin_submission().await;
         let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        Self::transmit(ctx, io, first_burst, cmd_sn, false).await?;
+        Ok(cmd_sn)
+    }
+
+    async fn transmit(
+        ctx: &mut WriteCtx<'_>,
+        io: &mut Exchange,
+        first_burst: usize,
+        cmd_sn: u32,
+        retry: bool,
+    ) -> Result<()> {
+        let imm_len = first_burst.min(ctx.peer_mrdsl());
         let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
         ctx.total_bytes = ctx.payload.len();
 
@@ -172,8 +185,32 @@ impl Start {
             pdu.append_data(&ctx.payload[0..imm_len])?;
         }
 
-        io.start_scsi(&ctx.conn, pdu).await?;
+        if retry {
+            ctx.conn.send(pdu).await?;
+        } else {
+            io.start_scsi(&ctx.conn, pdu).await?;
+        }
         ctx.sent_bytes = imm_len;
+        Ok(())
+    }
+
+    async fn unsolicited(
+        ctx: &mut WriteCtx<'_>,
+        io: &mut Exchange,
+        first_burst: usize,
+    ) -> Result<()> {
+        let immediate = ctx.sent_bytes;
+        if first_burst > immediate {
+            ctx.sent_bytes += send_window(
+                ctx,
+                io,
+                ctx.lun.get(),
+                Ttt::NONE,
+                immediate,
+                first_burst - immediate,
+            )
+            .await?;
+        }
         Ok(())
     }
 }
@@ -186,6 +223,7 @@ pub struct WaitR2T;
 async fn send_window(
     ctx: &mut WriteCtx<'_>,
     io: &mut Exchange,
+    lun: u64,
     ttt: u32,
     offset: usize,
     len: usize,
@@ -211,7 +249,7 @@ async fn send_window(
     for (data_sn, chunk) in ctx.payload[offset..end].chunks(mrdsl).enumerate() {
         let off = offset + data_sn * mrdsl;
         let header = ScsiDataOutBuilder::new()
-            .lun(ctx.lun.get())
+            .lun(lun)
             .initiator_task_tag(ctx.itt.get())
             .target_transfer_tag(ttt)
             .exp_stat_sn(ctx.exp_stat_sn.load(Ordering::SeqCst))
@@ -262,12 +300,15 @@ impl StateMachine<WriteCtx<'_>, WriteStep> for Start {
         } else {
             0
         };
-        Self::send_write_command(ctx, io, first_burst).await?;
-        let immediate = ctx.sent_bytes;
-        if first_burst > immediate {
-            ctx.sent_bytes +=
-                send_window(ctx, io, Ttt::NONE, immediate, first_burst - immediate)
-                    .await?;
+        let cmd_sn = Self::send_write_command(ctx, io, first_burst).await?;
+        Self::unsolicited(ctx, io, first_burst).await?;
+        if ctx.conn.erl1() {
+            ctx.last_response = Some(
+                recovery::receive(ctx, io, first_burst, cmd_sn)
+                    .await
+                    .inspect_err(|error| ctx.conn.transfer_error(error))?,
+            );
+            return Ok(Transition::Next(WriteStates::Finish(Finish)));
         }
         if ctx.sent_bytes >= ctx.total_bytes {
             Ok(Transition::Next(WriteStates::Finish(Finish)))
@@ -282,8 +323,7 @@ impl StateMachine<WriteCtx<'_>, WriteStep> for WaitR2T {
     async fn step(&self, ctx: &mut WriteCtx<'_>, io: &mut Exchange) -> WriteStep {
         let r2t = io.recv::<ReadyToTransfer>().await?;
         let h = r2t.header_view().context("failed read ReadyToTransfer")?;
-        ctx.exp_stat_sn
-            .store(h.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+        // R2T carries the next StatSN without consuming it (RFC 7143 §11.8.3).
         let ttt =
             Ttt::new(h.target_transfer_tag.get()).context("invalid R2T transfer tag")?;
         let offset = h.buffer_offset.get() as usize;
@@ -305,7 +345,7 @@ impl StateMachine<WriteCtx<'_>, WriteStep> for WaitR2T {
             );
         }
 
-        let sent = send_window(ctx, io, ttt.get(), offset, len).await?;
+        let sent = send_window(ctx, io, h.lun.get(), ttt.get(), offset, len).await?;
         ctx.sent_bytes = ctx.sent_bytes.saturating_add(sent);
 
         if ctx.sent_bytes >= ctx.total_bytes {
@@ -319,10 +359,18 @@ impl StateMachine<WriteCtx<'_>, WriteStep> for WaitR2T {
 /// Final step: wait for SCSI Command Response and validate GOOD status.
 impl StateMachine<WriteCtx<'_>, WriteStep> for Finish {
     async fn step(&self, ctx: &mut WriteCtx<'_>, io: &mut Exchange) -> WriteStep {
-        let rsp: PduResponse<ScsiCommandResponse> = io.recv().await?;
+        let rsp = match ctx.last_response.take() {
+            Some(response) => response,
+            None => {
+                let response = io.recv::<ScsiCommandResponse>().await?;
+                ctx.conn.complete_status(
+                    &ctx.exp_stat_sn,
+                    response.header_view()?.stat_sn.get(),
+                );
+                response
+            },
+        };
         let header = rsp.header_view()?;
-        ctx.exp_stat_sn
-            .store(header.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
 
         if header.response.decode()? != ResponseCode::CommandCompleted {
             bail!("WRITE failed: response={:?}", header.response);
@@ -362,6 +410,7 @@ impl<'ctx> StateMachineCtx<WriteCtx<'ctx>, WriteOutcome> for WriteCtx<'ctx> {
     async fn execute(&mut self, _cancel: &CancellationToken) -> Result<WriteOutcome> {
         debug!("Loop WRITE");
 
+        self.conn.track_status(&self.exp_stat_sn);
         let initial = self.state.take().context("state must be set WriteCtx")?;
         run(self, initial).await?;
         Ok(WriteOutcome {

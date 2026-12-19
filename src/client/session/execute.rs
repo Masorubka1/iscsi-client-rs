@@ -62,6 +62,15 @@ impl Session {
                     Err(error) if error.is::<crate::client::TaskAborted>() => {
                         return Err(error);
                     },
+                    // A transport failure leaves command execution uncertain.
+                    // Never replay it with a fresh CmdSN on an ERL1 session.
+                    Err(error) if self.erl1 => {
+                        if conn.conn.is_poisoned() {
+                            self.remove_connection(&conn);
+                            return Err(error.context(RecoveryExhausted { tsih, cid }));
+                        }
+                        return Err(error);
+                    },
                     Err(error) if conn.conn.is_poisoned() => {
                         warn!("TSIH={tsih} CID={cid} poisoned during command: {error}");
                     },
@@ -69,7 +78,7 @@ impl Session {
                 }
             }
 
-            if retries == self.max_connection_recovery_attempts {
+            if self.erl1 || retries == self.max_connection_recovery_attempts {
                 self.remove_connection(&conn);
                 return Err(RecoveryExhausted { tsih, cid }.into());
             }

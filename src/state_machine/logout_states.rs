@@ -102,7 +102,9 @@ type LogoutStepOut = Result<Transition<LogoutStates>>;
 
 impl StateMachine<LogoutCtx<'_>, LogoutStepOut> for Idle {
     async fn step(&self, ctx: &mut LogoutCtx<'_>, io: &mut Exchange) -> LogoutStepOut {
-        let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        let _submission = ctx.conn.begin_submission().await;
+        // LogoutRequestBuilder sets the immediate bit.
+        let cmd_sn = ctx.cmd_sn.load(Ordering::SeqCst);
         let exp_stat_sn = ctx.exp_stat_sn.load(Ordering::SeqCst);
         let header = LogoutRequestBuilder::new(ctx.reason.clone(), ctx.itt, ctx.cid)
             .cmd_sn(cmd_sn)
@@ -121,8 +123,7 @@ impl StateMachine<LogoutCtx<'_>, LogoutStepOut> for Wait {
         let rsp = io.recv::<LogoutResponse>().await?;
         let hv = rsp.header_view()?;
 
-        ctx.exp_stat_sn
-            .store(hv.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+        ctx.conn.complete_status(&ctx.exp_stat_sn, hv.stat_sn.get());
 
         if hv.response.decode()? != LogoutResponseCode::Success {
             bail!("LogoutResp: target returned {:?}", hv.response);
@@ -150,6 +151,7 @@ impl<'ctx> StateMachineCtx<LogoutCtx<'ctx>, PduResponse<LogoutResponse>>
         _cancel: &CancellationToken,
     ) -> Result<PduResponse<LogoutResponse>> {
         debug!("Loop logout");
+        self.conn.track_status(&self.exp_stat_sn);
         let initial = self.state.take().context("state must be set LogoutCtx")?;
         run(self, initial).await?;
         self.last_response.take().context("no last response in ctx")

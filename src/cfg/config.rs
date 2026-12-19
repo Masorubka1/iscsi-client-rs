@@ -268,6 +268,26 @@ impl Config {
         Ok(cfg)
     }
 
+    pub(crate) fn validate_recovery(&self) -> Result<()> {
+        let level = self.login.recovery.error_recovery_level;
+        ensure!(level <= 1, "unsupported ErrorRecoveryLevel {level}");
+        if level == 1 {
+            ensure!(
+                self.login.ordering.data_sequence_in_order == YesNo::Yes
+                    && self.login.ordering.data_pdu_in_order == YesNo::Yes,
+                "ERL1 requires ordered data sequences and PDUs"
+            );
+            ensure!(
+                self.login.flow.max_recv_data_segment_length > 0
+                    && self.login.flow.max_burst_length > 0
+                    && self.login.write_flow.max_outstanding_r2t > 0
+                    && self.runtime.response_queue_capacity > 0,
+                "invalid ERL1 data limits"
+            );
+        }
+        Ok(())
+    }
+
     /// Validates invariants and normalizes derived fields.
     pub fn validate_and_normalize(&mut self) -> Result<()> {
         self.login.auth.validate()?;
@@ -281,6 +301,7 @@ impl Config {
             }
         }
 
+        self.validate_recovery()?;
         // Ensure the declared iSCSIProtocolLevel is valid if provided.
         if let Some(lv) = self.login.extensions.iscsi_protocol_level {
             ensure!(lv >= 1, "iSCSIProtocolLevel must be >= 1");
@@ -390,6 +411,10 @@ pub fn login_keys_chap_response(user: &str, chap_r_upper_hex_with_0x: &str) -> V
 /// Builds the Operational Negotiation payload (only operational keys). Ordering
 /// is canonical and unset/empty values are skipped.
 pub fn login_keys_operational(cfg: &Config) -> Vec<u8> {
+    operational_keys(cfg, true)
+}
+
+pub(crate) fn operational_keys(cfg: &Config, leading: bool) -> Vec<u8> {
     let n = &cfg.login;
 
     // (1) Base operational parameters.
@@ -442,6 +467,17 @@ pub fn login_keys_operational(cfg: &Config) -> Vec<u8> {
         // Connections.
         ("MaxConnections", Some(n.limits.max_connections.to_string())),
     ];
+
+    // A non-leading connection inherits the session keys, including ERL.
+    if !leading {
+        items.retain(|(key, _)| {
+            matches!(
+                *key,
+                "HeaderDigest" | "DataDigest" | "MaxRecvDataSegmentLength"
+            )
+        });
+        return build_kv_sorted(items);
+    }
 
     // (2) RFC7143 extensions.
     if let Some(tr) = &n.extensions.task_reporting {

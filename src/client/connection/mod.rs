@@ -4,6 +4,8 @@
 // Copyright (C) 2012-2025 Andrei Maltsev
 
 mod read;
+mod recovery;
+pub(crate) use recovery::SnackRejected;
 mod state;
 mod write;
 
@@ -67,14 +69,24 @@ pub struct ClientConnection {
     cancel: CancellationToken,
     /// Stop admitting commands while allowing active exchanges to finish.
     pub(crate) stop_writes: CancellationToken,
+    command_order: Arc<tokio::sync::Mutex<()>>,
     state: ConnectionState,
+    recovery: OnceCell<recovery::StatusWindow>,
+    failure: OnceCell<String>,
 }
 
 impl ClientConnection {
     /// Establishes a new TCP connection to the given address.
-    pub async fn connect(cfg: Config, cancel: CancellationToken) -> Result<Arc<Self>> {
+    pub async fn connect(
+        mut cfg: Config,
+        cancel: CancellationToken,
+    ) -> Result<Arc<Self>> {
         #[cfg(feature = "profiling-puffin")]
         profiling::function_scope!();
+        if cfg.login.identity.session_type.is_discovery() {
+            cfg.login.recovery.error_recovery_level = 0;
+        }
+        cfg.validate_recovery()?;
         let transport = Transport::connect(&cfg, cancel.clone()).await?;
         let pending = PendingRequests::new(cfg.runtime.response_queue_capacity);
         let conn = Arc::new(Self {
@@ -84,7 +96,10 @@ impl ClientConnection {
             session_ref: OnceCell::new(),
             cancel,
             stop_writes: CancellationToken::new(),
+            command_order: Arc::default(),
             state: ConnectionState::default(),
+            recovery: OnceCell::new(),
+            failure: OnceCell::new(),
         });
 
         let reader = Arc::clone(&conn);
@@ -107,9 +122,16 @@ impl ClientConnection {
     /// sent command.
     pub(crate) async fn begin_submission(
         &self,
-    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        let session = self.session_ref.get()?.session.upgrade()?;
-        Some(session.submission.clone().read_owned().await)
+    ) -> (
+        Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        let order = self.command_order.clone().lock_owned().await;
+        let gate = match self.session_ref.get().and_then(|sr| sr.session.upgrade()) {
+            Some(session) => Some(session.submission.clone().read_owned().await),
+            None => None,
+        };
+        (gate, order)
     }
 
     pub(crate) fn bind_session(&self, session: Weak<Session>, cid: Cid) {
@@ -185,6 +207,7 @@ impl ClientConnection {
 
     pub(crate) fn poison(&self, reason: impl Into<String>) {
         let reason = reason.into();
+        let _ = self.failure.set(reason.clone());
         let first_poison = self.state.mark_poisoned();
         self.stop_writes.cancel();
         self.cancel.cancel();

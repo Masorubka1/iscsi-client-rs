@@ -392,3 +392,76 @@ async fn reset_only_concludes_matching_lun_across_connections_on_success() -> Re
     pool.cancel_token().cancel();
     Ok(())
 }
+
+#[tokio::test]
+async fn erl1_requires_explicit_target_confirmation() -> Result<()> {
+    for reply in [
+        "",
+        "ErrorRecoveryLevel=0\0",
+        "ErrorRecoveryLevel=1\0",
+        "ErrorRecoveryLevel=1\0ErrorRecoveryLevel=0\0",
+    ] {
+        let mut cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        cfg.login.transport.target_address = listener.local_addr()?.to_string();
+        cfg.login.recovery.error_recovery_level = 1;
+        let pool = Pool::new(&cfg);
+        let conn =
+            ClientConnection::connect(cfg.clone(), pool.cancel_token().child_token())
+                .await?;
+        let negotiation = format!("HeaderDigest=None\0{reply}");
+        let login = pool.login_and_insert(
+            Arc::from(cfg.login.identity.target_name.as_str()),
+            Isid::new([0, 1, 2, 3, 4, 5]),
+            Cid::ZERO,
+            conn,
+        );
+        let (result, peer) = tokio::join!(
+            login,
+            accept_login(&listener, negotiation.as_bytes(), Tsih::new(1))
+        );
+        let _peer = peer?;
+        let accepted = reply == "ErrorRecoveryLevel=1\0";
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        assert_eq!(pool.sessions.len(), usize::from(accepted));
+        pool.cancel_token().cancel();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn erl1_second_connection_inherits_session_negotiation() -> Result<()> {
+    let mut cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    cfg.login.transport.target_address = listener.local_addr()?.to_string();
+    cfg.login.recovery.error_recovery_level = 1;
+    cfg.login.limits.max_connections = 2;
+    let pool = Pool::new(&cfg);
+    let connect =
+        || ClientConnection::connect(cfg.clone(), pool.cancel_token().child_token());
+    let login = pool.login_and_insert(
+        Arc::from(cfg.login.identity.target_name.as_str()),
+        Isid::new([0, 1, 2, 3, 4, 5]),
+        Cid::ZERO,
+        connect().await?,
+    );
+    let (tsih, _first) = tokio::try_join!(
+        login,
+        accept_login(&listener, b"ErrorRecoveryLevel=1\0", Tsih::new(1))
+    )?;
+    let attach = pool.add_connection_to_session(tsih, Cid::new(1), connect().await?);
+    let (_, _second) = tokio::try_join!(
+        attach,
+        accept_login(&listener, b"HeaderDigest=None\0", tsih)
+    )?;
+    assert_eq!(
+        pool.sessions
+            .get(&tsih)
+            .context("missing ERL1 session")?
+            .conns
+            .len(),
+        2
+    );
+    pool.cancel_token().cancel();
+    Ok(())
+}

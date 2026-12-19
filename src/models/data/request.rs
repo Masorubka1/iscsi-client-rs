@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-/// BHS for SCSI Data-Out (opcode 0x26)
+/// BHS for SCSI Data-Out (opcode 0x05)
 #[repr(C)]
 #[derive(Debug, Default, PartialEq, ZFromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct ScsiDataOut {
@@ -32,8 +32,9 @@ pub struct ScsiDataOut {
     pub lun: U64<BigEndian>,          // Bytes 8..16: LUN
     pub initiator_task_tag: U32<BigEndian>, // Bytes 16..20: ITT
     pub target_transfer_tag: U32<BigEndian>, // Bytes 20..24: TTT
-    pub exp_stat_sn: U32<BigEndian>,  // Bytes 24..28: ExpStatSN
-    pub reserved3: [u8; 8],           // Bytes 28..36: reserved
+    pub reserved_cmd_sn: [u8; 4],     // Bytes 24..28: reserved
+    pub exp_stat_sn: U32<BigEndian>,  // Bytes 28..32: ExpStatSN
+    pub reserved3: [u8; 4],           // Bytes 32..36: reserved
     pub data_sn: U32<BigEndian>,      // Bytes 36..40: DataSN
     pub buffer_offset: U32<BigEndian>, // Bytes 40..44: data buffer offset
     pub reserved4: u32,               // Bytes 44..48: reserved

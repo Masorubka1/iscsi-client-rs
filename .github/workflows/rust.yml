@@ -233,6 +233,9 @@ jobs:
           - mode: crc
             config: tests/configs/lio/crc.yaml
             host_port: 3263
+          - mode: erl1
+            config: tests/configs/lio/erl1.yaml
+            host_port: 3265
     steps:
       - uses: actions/checkout@v7
 

@@ -8,19 +8,26 @@
 use anyhow::Result;
 use enum_dispatch::enum_dispatch;
 
-use crate::models::{
-    command::{request::ScsiCommandRequest, response::ScsiCommandResponse},
-    common::{BasicHeaderSegment, SendingData},
-    data::{request::ScsiDataOut, response::ScsiDataIn},
-    identifiers::Itt,
-    login::{request::LoginRequest, response::LoginResponse},
-    logout::{request::LogoutRequest, response::LogoutResponse},
-    nop::{request::NopOutRequest, response::NopInResponse},
-    opcode::{BhsOpcode, Opcode},
-    ready_2_transfer::response::ReadyToTransfer,
-    reject::response::RejectPdu,
-    task_management::{request::TaskManagementRequest, response::TaskManagementResponse},
-    text::{request::TextRequest, response::TextResponse},
+use crate::{
+    client::pdu_connection::FromBytes,
+    models::{
+        async_message::AsyncMessage,
+        command::{request::ScsiCommandRequest, response::ScsiCommandResponse},
+        common::{BasicHeaderSegment, SendingData},
+        data::{request::ScsiDataOut, response::ScsiDataIn},
+        identifiers::Itt,
+        login::{request::LoginRequest, response::LoginResponse},
+        logout::{request::LogoutRequest, response::LogoutResponse},
+        nop::{request::NopOutRequest, response::NopInResponse},
+        opcode::{BhsOpcode, Opcode},
+        ready_2_transfer::response::ReadyToTransfer,
+        reject::response::RejectPdu,
+        snack::SnackRequest,
+        task_management::{
+            request::TaskManagementRequest, response::TaskManagementResponse,
+        },
+        text::{request::TextRequest, response::TextResponse},
+    },
 };
 
 /// An enum representing any iSCSI Protocol Data Unit (PDU).
@@ -40,6 +47,8 @@ pub enum Pdu<'a> {
     TextResponse(&'a mut TextResponse),
     LoginResponse(&'a mut LoginResponse),
     ScsiDataIn(&'a mut ScsiDataIn),
+    SnackRequest(&'a mut SnackRequest),
+    AsyncMessage(&'a mut AsyncMessage),
     RejectPdu(&'a mut RejectPdu),
     ReadyToTransfer(&'a mut ReadyToTransfer),
     LogoutRequest(&'a mut LogoutRequest),
@@ -89,6 +98,12 @@ impl<'a> Pdu<'a> {
             Opcode::LoginResp => {
                 let rsp = LoginResponse::from_bhs_bytes(bytes)?;
                 Ok(Pdu::LoginResponse(rsp))
+            },
+            Opcode::SnackReq => {
+                Ok(Pdu::SnackRequest(SnackRequest::from_bhs_bytes(bytes)?))
+            },
+            Opcode::AsyncMessage => {
+                Ok(Pdu::AsyncMessage(AsyncMessage::from_bhs_bytes(bytes)?))
             },
             Opcode::Reject => {
                 let rsp = RejectPdu::from_bhs_bytes(bytes)?;

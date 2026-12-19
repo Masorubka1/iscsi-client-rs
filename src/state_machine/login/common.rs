@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
-    cfg::config::{AuthConfig, Config, login_keys_operational},
+    cfg::config::{AuthConfig, Config, operational_keys},
     client::{Exchange, client::ClientConnection},
     models::{
         common::{BasicHeaderSegment, Builder, HEADER_LEN},
@@ -158,9 +158,9 @@ pub(super) async fn enter_full_feature(
         .csg(Stage::Operational)
         .nsg(Stage::FullFeature)
         .versions(last.version_max, last.version_active);
-    let keys = login_keys_operational(&ctx.conn.cfg);
+    let keys = operational_keys(&ctx.conn.cfg, ctx.tsih.is_none());
     let rsp = login_request(ctx, io, header, &keys).await?;
-    verify_operational_negotiation(&ctx.conn.cfg, &rsp)?;
+    verify_operational_negotiation(&ctx.conn.cfg, ctx.tsih.is_none(), &rsp)?;
     ctx.last_response = Some(rsp);
     Ok(Transition::Done)
 }
@@ -241,6 +241,7 @@ fn parse_login_text_map(data: &[u8]) -> Result<HashMap<String, Vec<String>>> {
 /// the configuration.
 pub(crate) fn verify_operational_negotiation(
     cfg: &Config,
+    leading: bool,
     rsp: &PduResponse<LoginResponse>,
 ) -> Result<()> {
     let header = rsp.header_view()?;
@@ -262,7 +263,13 @@ pub(crate) fn verify_operational_negotiation(
     }
 
     let server = parse_login_text_map(data)?;
-    let expected_bytes = login_keys_operational(cfg);
+    if leading
+        && cfg.login.recovery.error_recovery_level == 1
+        && !matches!(server.get("ErrorRecoveryLevel").map(Vec::as_slice), Some([level]) if level == "1")
+    {
+        bail!("target did not confirm ErrorRecoveryLevel=1");
+    }
+    let expected_bytes = operational_keys(cfg, leading);
     let expected = parse_login_text_map(expected_bytes.as_slice())?;
 
     let mut mismatches = Vec::new();
