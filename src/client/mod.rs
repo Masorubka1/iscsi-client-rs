@@ -18,3 +18,7 @@ pub mod pool_sessions;
 /// Session state, command execution, and recovery.
 pub mod session;
 mod transport;
+
+#[cfg(test)]
+#[path = "../../tests/unit_tests/test_pending_requests.rs"]
+mod test_pending_requests;

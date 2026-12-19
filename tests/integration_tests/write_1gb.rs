@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use iscsi_client_rs::{
-    cfg::{config::Config, logger::init_logger},
+    cfg::config::Config,
     client::{client::ClientConnection, pool_sessions::Pool},
     control_block::{
         read::build_read10,
@@ -19,7 +19,7 @@ use iscsi_client_rs::{
 };
 use serial_test::serial;
 
-use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_path};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config};
 
 fn fill_pattern(buf: &mut [u8], blk_sz: usize, lba_start: u64) {
     assert!(blk_sz > 0 && buf.len() % blk_sz == 0);
@@ -53,7 +53,11 @@ fn choose_lba_safely(max_lba: u64, need_blocks: u64) -> Result<u32> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn write10_read10_1_gib_plain_pool_multi_tsih_mcs() -> Result<()> {
-    let _ = init_logger(&test_path());
+    // Keep the original transport failure visible even if recovery also fails.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .try_init();
     let cfg: Arc<Config> = Arc::new(load_config()?);
 
     // --- Pool: логиним несколько сессий (tsih) из конфигурации ---

@@ -5,7 +5,7 @@ updates:
     directory: "/" # если workspace в корне, этого достаточно
     schedule:
       interval: "weekly" # daily/weekly/monthly
-    labels: ["deps", "rust"]
+    labels: ["deps"]
     open-pull-requests-limit: 10
 
   # GitHub Actions
@@ -13,4 +13,4 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    labels: ["deps", "ci"]
+    labels: ["deps"]
