@@ -72,6 +72,7 @@ impl Pool {
                     isid,
                     target_name,
                     conns: DashMap::with_capacity(self.max_connections as usize),
+                    submission: Default::default(),
                     cmd_sn: Arc::new(AtomicU32::new(hdr.exp_cmd_sn.get())),
                     cancel: self.cancel.clone(),
                     max_connection_recovery_attempts: self

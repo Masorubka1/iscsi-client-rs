@@ -58,6 +58,25 @@ async fn invalid_authentication_is_rejected() -> Result<()> {
             missing_chap.login.auth = AuthConfig::None;
             assert_login_rejected(missing_chap, 33).await?;
         },
+        AuthConfig::MutualChap { initiator, target } => {
+            let mut invalid = cfg.clone();
+            let mut wrong = target.clone();
+            wrong.secret.push_str("-wrong");
+            invalid.login.auth = AuthConfig::MutualChap {
+                initiator: initiator.clone(),
+                target: wrong,
+            };
+            assert_login_rejected(invalid, 35).await?;
+
+            let mut invalid = cfg.clone();
+            let mut wrong = initiator.clone();
+            wrong.secret.push_str("-wrong");
+            invalid.login.auth = AuthConfig::MutualChap {
+                initiator: wrong,
+                target: target.clone(),
+            };
+            assert_login_rejected(invalid, 36).await?;
+        },
         AuthConfig::None => {
             let mut unexpected_chap = cfg;
             unexpected_chap.login.auth = AuthConfig::Chap(ChapConfig {

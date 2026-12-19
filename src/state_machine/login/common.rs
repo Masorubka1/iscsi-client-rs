@@ -80,10 +80,16 @@ impl<'a> LoginCtx<'a> {
     ) -> Result<PduResponse<LoginResponse>> {
         let mut ctx = Self::new(conn.clone(), isid, cid, tsih);
         match &conn.cfg.login.auth {
-            AuthConfig::Chap(_) => ctx.set_chap_login(),
+            AuthConfig::Chap(_) | AuthConfig::MutualChap { .. } => ctx.set_chap_login(),
             AuthConfig::None => ctx.set_plain_login(),
         }
-        ctx.execute(cancel).await
+        let result = ctx.execute(cancel).await;
+        if result.is_err() && matches!(conn.cfg.login.auth, AuthConfig::MutualChap { .. })
+        {
+            conn.poison("mutual CHAP login failed");
+            let _ = conn.half_close_writes().await;
+        }
+        result
     }
 
     /// Sets the login state to use plain authentication.
@@ -128,8 +134,18 @@ pub(super) async fn login_request(
     header.to_bhs_bytes(&mut ctx.buf)?;
     let mut pdu = PduRequest::<LoginRequest>::new_request(ctx.buf, &ctx.conn.cfg);
     pdu.append_data(keys)?;
-    io.login(&ctx.conn, header.get_initiator_task_tag(), pdu)
-        .await
+    let response = io
+        .login(&ctx.conn, header.get_initiator_task_tag(), pdu)
+        .await?;
+    let header = response.header_view()?;
+    if header.status_class.raw() != 0 || header.status_detail.raw() != 0 {
+        bail!(
+            "login rejected with status {:?}/{:?}",
+            header.status_class,
+            header.status_detail
+        );
+    }
+    Ok(response)
 }
 
 pub(super) async fn enter_full_feature(

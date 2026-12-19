@@ -242,6 +242,7 @@ type ReadStepOut = Result<Transition<ReadStates>>;
 
 impl StateMachine<ReadCtx<'_>, ReadStepOut> for Start {
     async fn step(&self, ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> ReadStepOut {
+        let _submission = ctx.conn.begin_submission().await;
         let sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
         let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
 

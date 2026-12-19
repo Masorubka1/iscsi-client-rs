@@ -285,3 +285,110 @@ async fn abort_task_closes_only_the_referenced_command_on_success() -> Result<()
     conn.graceful_quiesce(Duration::ZERO).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn reset_only_concludes_matching_lun_across_connections_on_success() -> Result<()> {
+    use iscsi_client_rs::{
+        client::TaskAborted,
+        models::{
+            identifiers::Lun, task_management::response::TaskManagementResponseCode,
+        },
+        state_machine::tur_states::TurCtx,
+    };
+    let mut cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    cfg.login.transport.target_address = listener.local_addr()?.to_string();
+    cfg.login.limits.max_connections = 2;
+    let negotiation = login_keys_operational(&cfg);
+    let tsih = Tsih::new(1);
+    let pool = Pool::new(&cfg);
+    let connect =
+        || ClientConnection::connect(cfg.clone(), pool.cancel_token().child_token());
+    let first = Cid::ZERO;
+    let second = Cid::from(1);
+    let login = pool.login_and_insert(
+        Arc::from(cfg.login.identity.target_name.as_str()),
+        Isid::new([0, 1, 2, 3, 4, 5]),
+        first,
+        connect().await?,
+    );
+    let (_, mut a) =
+        tokio::try_join!(login, accept_login(&listener, &negotiation, tsih))?;
+    let attach = pool.add_connection_to_session(tsih, second, connect().await?);
+    let (_, mut b) =
+        tokio::try_join!(attach, accept_login(&listener, &negotiation, tsih))?;
+    let session = pool.session(tsih)?;
+    let lun = Lun::new(1 << 48);
+    let tur = |cid, unit| {
+        session.execute_with_ctx(cid, move |env| TurCtx::from_execute_env(env, unit))
+    };
+    let mut first_task = std::pin::pin!(tur(first, lun));
+    let mut second_task = std::pin::pin!(tur(second, lun));
+    let target = async {
+        let mut original = [0; HEADER_LEN];
+        let mut other = [0; HEADER_LEN];
+        b.read_exact(&mut other).await?;
+        assert_eq!(&other[8..16], &[0; 8]);
+        tokio::select! {
+            result = &mut first_task => panic!("early completion {result:?}"),
+            result = a.read_exact(&mut original) => { result?; },
+        }
+        tokio::select! {
+            result = &mut second_task => panic!("early completion {result:?}"),
+            result = b.read_exact(&mut original) => { result?; },
+        }
+        for (sn, code, expected) in [
+            (11u32, 255, TaskManagementResponseCode::FunctionRejected),
+            (12, 0, TaskManagementResponseCode::FunctionComplete),
+        ] {
+            let reply = async {
+                let mut req = [0; HEADER_LEN];
+                a.read_exact(&mut req).await?;
+                assert_eq!(&req[..2], &[0x42, 0x85]);
+                assert_eq!(&req[8..16], &lun.get().to_be_bytes());
+                assert_eq!(&req[20..24], &[255; 4]);
+                assert_eq!(&req[24..28], &4u32.to_be_bytes());
+                assert_eq!(&req[28..32], &sn.to_be_bytes());
+                assert_eq!(&req[32..40], &[0; 8]);
+                let mut rsp = [0; HEADER_LEN];
+                rsp[..3].copy_from_slice(&[0x22, 0x80, code]);
+                rsp[16..20].copy_from_slice(&req[16..20]);
+                rsp[24..28].copy_from_slice(&sn.to_be_bytes());
+                a.write_all(&rsp).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (response, ()) =
+                tokio::try_join!(session.logical_unit_reset(first, lun), reply)?;
+            assert_eq!(response, expected);
+            if code != 0 {
+                assert!(timeout(Duration::ZERO, &mut first_task).await.is_err());
+                assert!(timeout(Duration::ZERO, &mut second_task).await.is_err());
+            }
+        }
+        let mut rsp = [0; HEADER_LEN];
+        rsp[..2].copy_from_slice(&[0x21, 0x80]);
+        rsp[16..20].copy_from_slice(&other[16..20]);
+        rsp[24..28].copy_from_slice(&11u32.to_be_bytes());
+        b.write_all(&rsp).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (other, reset) = timeout(Duration::from_secs(3), async {
+        tokio::join!(tur(second, Lun::ZERO), target)
+    })
+    .await?;
+    reset?;
+    let (one, two) = timeout(Duration::from_secs(1), async {
+        tokio::join!(first_task, second_task)
+    })
+    .await?;
+    for result in [one, two] {
+        assert!(
+            result
+                .expect_err("task still completed")
+                .is::<TaskAborted>()
+        );
+    }
+    other?;
+    pool.cancel_token().cancel();
+    Ok(())
+}

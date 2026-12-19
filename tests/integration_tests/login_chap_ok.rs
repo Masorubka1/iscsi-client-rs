@@ -25,7 +25,10 @@ async fn login_chap_ok() -> Result<()> {
     let cfg: Config = load_config()?;
 
     // Skip if auth method is not CHAP in the test config
-    if !matches!(cfg.login.auth, AuthConfig::Chap(_)) {
+    if !matches!(
+        cfg.login.auth,
+        AuthConfig::Chap(_) | AuthConfig::MutualChap { .. }
+    ) {
         eprintln!("skip: auth.method != chap in TEST_CONFIG");
         return Ok(());
     }

@@ -17,7 +17,7 @@ use crate::{
     models::identifiers::{CmdSn, Itt, Lun},
 };
 
-/// The target acknowledged ABORT TASK for this outstanding command.
+/// A successful ABORT TASK or LOGICAL UNIT RESET concluded this command.
 #[derive(Debug, thiserror::Error)]
 #[error("SCSI task {itt} aborted")]
 pub struct TaskAborted {
@@ -148,6 +148,17 @@ impl PendingRequests {
             itt,
             sender: route.sender.downgrade(),
         })
+    }
+
+    /// Called under the session submission gate. Keep queued replies readable.
+    pub(in crate::client) fn complete_reset(&self, lun: Lun) {
+        self.senders.retain(|_, route| {
+            if route.task.is_some_and(|(task_lun, _)| task_lun == lun) {
+                route.aborted.store(true, Ordering::Relaxed);
+                return false;
+            }
+            true
+        });
     }
 
     /// Close only the original route. Already queued responses can still be

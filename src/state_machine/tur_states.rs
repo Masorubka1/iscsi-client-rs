@@ -109,6 +109,7 @@ impl StateMachine<TurCtx<'_>, TurStepOut> for Idle {
     async fn step(&self, ctx: &mut TurCtx<'_>, io: &mut Exchange) -> TurStepOut {
         ctx.cbd = scsi_cdb::TestUnitReady::new().build();
 
+        let _submission = ctx.conn.begin_submission().await;
         let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
         let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
 

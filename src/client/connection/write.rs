@@ -39,7 +39,6 @@ impl ClientConnection {
 
         let (header, data) = request
             .to_bytes(self.cfg.login.flow.max_recv_data_segment_length as usize)?;
-        debug!("SEND {request:?}");
         debug!("Size_header: {} Size_data: {}", header.len(), data.len());
 
         self.transport
