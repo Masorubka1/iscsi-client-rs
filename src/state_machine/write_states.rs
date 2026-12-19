@@ -144,8 +144,8 @@ impl Start {
         io: &mut Exchange,
         first_burst: usize,
     ) -> Result<u32> {
-        let _submission = ctx.conn.begin_submission().await;
-        let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        let submission = ctx.conn.begin_command(&ctx.cmd_sn).await;
+        let cmd_sn = submission.cmd_sn;
         Self::transmit(ctx, io, first_burst, cmd_sn, false).await?;
         Ok(cmd_sn)
     }

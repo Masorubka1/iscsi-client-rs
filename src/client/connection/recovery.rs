@@ -4,12 +4,9 @@
 //! Per-connection StatSN tracking for ERL1 (RFC 7143 §§7.8–7.9).
 //! Receipt and acknowledgement differ when a READ is still missing data.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU32, Ordering},
 };
 
 use anyhow::{Result, bail, ensure};
@@ -33,92 +30,8 @@ use crate::{
 #[error("{0} SNACK rejected: Protocol Service CRC error")]
 pub(crate) struct SnackRejected(pub(crate) &'static str);
 
-#[derive(Debug)]
-pub(super) struct StatusWindow {
-    pub(super) ack: Arc<AtomicU32>,
-    state: Mutex<Window>,
-}
-
-#[derive(Debug)]
-struct Window {
-    probe: Option<Itt>,
-    covered: u32,
-    received: HashMap<u32, (Itt, bool)>,
-    retries: HashMap<u32, u8>,
-}
-
-impl StatusWindow {
-    fn observe(
-        &self,
-        sn: u32,
-        itt: Itt,
-        numbered: bool,
-        corrupt: bool,
-        replacement: bool,
-        limit: usize,
-    ) -> Result<(bool, Option<SnackRequest>)> {
-        let mut state = self.state.lock().expect("status window");
-        let base = self.ack.load(Ordering::SeqCst);
-        let distance = sn.wrapping_sub(base);
-        if distance >= 1 << 31 {
-            return Ok((!numbered, None));
-        }
-        ensure!(
-            distance as usize <= limit,
-            "StatSN gap exceeds recovery window"
-        );
-        if let Some(&(owner, complete)) = state.received.get(&sn) {
-            // An R-Data response can replace a pending status with the same StatSN.
-            if numbered && !complete {
-                ensure!(owner == itt, "StatSN {sn} changed ITT");
-            }
-            if !numbered || complete || !replacement {
-                return Ok((!numbered, None));
-            }
-            if !corrupt {
-                state.retries.remove(&sn);
-                return Ok((true, None));
-            }
-        }
-        let first = state.covered;
-        let gap = sn.wrapping_sub(first);
-        let mut request = None;
-        if gap < 1 << 31 {
-            let count = gap + u32::from(corrupt);
-            if count > 0 {
-                request = Some(SnackRequest::status(first, count, base));
-            }
-            state.covered = sn.wrapping_add(u32::from(numbered));
-        }
-        if corrupt {
-            let retries = state.retries.entry(sn).or_default();
-            ensure!(*retries < 3, "repeated status digest error at StatSN {sn}");
-            *retries += 1;
-            return Ok((
-                false,
-                request.or_else(|| Some(SnackRequest::status(sn, 1, base))),
-            ));
-        }
-        if numbered {
-            state.retries.remove(&sn);
-            state.received.insert(sn, (itt, false));
-        }
-        Ok((true, request))
-    }
-
-    fn complete(&self, sn: u32) {
-        let mut state = self.state.lock().expect("status window");
-        if let Some(entry) = state.received.get_mut(&sn) {
-            entry.1 = true;
-        }
-        let mut next = self.ack.load(Ordering::SeqCst);
-        while state.received.get(&next).is_some_and(|entry| entry.1) {
-            state.received.remove(&next);
-            next = next.wrapping_add(1);
-        }
-        self.ack.store(next, Ordering::SeqCst);
-    }
-}
+mod status;
+pub(super) use status::StatusWindow;
 
 impl ClientConnection {
     /// Abandoning a transfer without its final status leaves the connection
@@ -135,15 +48,7 @@ impl ClientConnection {
 
     pub(crate) fn track_status(&self, ack: &Arc<AtomicU32>) {
         if self.erl1() {
-            self.recovery.get_or_init(|| StatusWindow {
-                ack: ack.clone(),
-                state: Mutex::new(Window {
-                    probe: None,
-                    covered: ack.load(Ordering::SeqCst),
-                    received: HashMap::new(),
-                    retries: HashMap::new(),
-                }),
-            });
+            self.recovery.get_or_init(|| StatusWindow::new(ack.clone()));
         }
     }
 
@@ -170,14 +75,8 @@ impl ClientConnection {
             return Ok(());
         };
         let window = self.recovery.get().expect("ERL1 initialized");
-        let itt = {
-            let mut state = window.state.lock().expect("status window");
-            if state.probe.is_some() {
-                return Ok(());
-            }
-            let itt = session.itt_gen.fetch_inc();
-            state.probe = Some(itt);
-            itt
+        let Some(itt) = window.start_probe(|| session.itt_gen.fetch_inc()) else {
+            return Ok(());
         };
         let mut header = [0; HEADER_LEN];
         NopOutRequestBuilder::new()
@@ -295,17 +194,9 @@ impl ClientConnection {
         if !deliver || corrupt {
             return Ok(false);
         }
-        if op == Opcode::NopIn && numbered {
-            let probe = window
-                .state
-                .lock()
-                .expect("status window")
-                .probe
-                .take_if(|itt| *itt == incoming.itt);
-            if probe.is_some() {
-                window.complete(sn);
-                return Ok(false);
-            }
+        if op == Opcode::NopIn && numbered && window.finish_probe(incoming.itt) {
+            window.complete(sn);
+            return Ok(false);
         }
         if op == Opcode::AsyncMessage {
             window.complete(sn);
