@@ -109,7 +109,7 @@ impl<'a> ReadCtx<'a> {
             buf: [0u8; HEADER_LEN],
             last_response: None,
             rt: ReadRuntime {
-                acc: Vec::with_capacity(read_len as usize),
+                acc: Vec::new(),
                 cur_cmd_sn: None,
                 status_in_datain: None,
                 residual_in_datain: None,
@@ -133,6 +133,21 @@ impl<'a> ReadCtx<'a> {
         Ok(done)
     }
 
+    fn append_owned(&mut self, pdu: PduResponse<ScsiDataIn>) -> Result<bool> {
+        let h = pdu.header_view()?;
+        if self.rt.acc.is_empty()
+            && h.buffer_offset.get() == 0
+            && h.get_status_bit()
+            && h.get_real_final_bit()
+        {
+            self.rt.status_in_datain = h.scsi_status();
+            self.rt.residual_in_datain = Some(h.residual_effective());
+            self.rt.acc = pdu.into_data()?;
+            return Ok(true);
+        }
+        self.append_data(&pdu)
+    }
+
     fn append_data(&mut self, pdu: &PduResponse<ScsiDataIn>) -> Result<bool> {
         let h = pdu.header_view()?;
 
@@ -148,6 +163,9 @@ impl<'a> ReadCtx<'a> {
         let data = pdu.data()?;
 
         if !data.is_empty() {
+            if self.rt.acc.is_empty() {
+                self.rt.acc.reserve(self.read_len as usize);
+            }
             self.rt.acc.extend_from_slice(data);
         }
 
@@ -253,8 +271,8 @@ type ReadStepOut = Result<Transition<ReadStates>>;
 
 impl StateMachine<ReadCtx<'_>, ReadStepOut> for Start {
     async fn step(&self, ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> ReadStepOut {
-        let _submission = ctx.conn.begin_submission().await;
-        let sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        let submission = ctx.conn.begin_command(&ctx.cmd_sn).await;
+        let sn = submission.cmd_sn;
         let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
 
         let header = ScsiCommandRequestBuilder::new()
@@ -290,9 +308,11 @@ impl StateMachine<ReadCtx<'_>, ReadStepOut> for ReadWait {
             .context("unexpected PDU while read")?
         {
             ReadPdu::DataIn(pdu) => {
-                if !ctx.apply_datain_append(&pdu)? {
+                let sn = pdu.header_view()?.stat_sn_or_rsvd.get();
+                if !ctx.append_owned(pdu)? {
                     return Ok(Transition::Stay);
                 }
+                ctx.conn.complete_status(&ctx.exp_stat_sn, sn);
             },
             ReadPdu::CmdResp(rsp) => ctx.last_response = Some(rsp),
         }

@@ -18,3 +18,21 @@ mod connection_state;
 mod test_connection_state;
 #[path = "loom/test_itt.rs"]
 mod test_itt;
+
+use iscsi_client_rs::models::{identifiers::Itt, snack::SnackRequest};
+use loom::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+#[path = "../src/client/connection/recovery/status.rs"]
+mod status;
+#[path = "loom/test_recovery.rs"]
+mod test_recovery;
+
+use loom::sync::atomic::AtomicBool;
+#[path = "../src/client/exchange/request_token.rs"]
+mod request_token;
+#[path = "../src/client/connection/submission.rs"]
+mod submission;
+#[path = "loom/test_commands.rs"]
+mod test_commands;

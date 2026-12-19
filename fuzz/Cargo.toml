@@ -1,0 +1,31 @@
+[package]
+name = "iscsi-client-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+iscsi-client-rs = { path = ".." }
+libfuzzer-sys = "0.4"
+anyhow = "1"
+tracing = "0.1"
+bytes = "1"
+
+[[bin]]
+name = "pdu"
+path = "fuzz_targets/pdu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login"
+path = "fuzz_targets/login.rs"
+test = false
+doc = false
+bench = false

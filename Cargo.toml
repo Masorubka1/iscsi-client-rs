@@ -1,10 +1,11 @@
 [package]
 name = "iscsi-client-rs"
-version = "0.0.9"
+version = "0.0.10"
 authors = ["Andrei Maltsev"]
 edition = "2024"
 description = "A pure-Rust iSCSI initiator library"
 license = "AGPL-3.0-or-later"
+exclude = ["/fuzz"]
 repository = "https://github.com/Masorubka1/iscsI-client-rs.git"
 documentation = "https://docs.rs/iscsi-client-rs"
 keywords = ["iscsi", "initiator", "client", "storage", "async"]
@@ -89,3 +90,7 @@ large_enum_variant = "deny"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(iscsi_loom)'] }
+
+[[bench]]
+name = "io"
+harness = false

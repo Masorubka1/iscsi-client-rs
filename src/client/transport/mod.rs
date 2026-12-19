@@ -7,6 +7,7 @@ pub mod codec;
 mod timeout;
 
 use std::{
+    io::{self, IoSlice},
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
@@ -30,6 +31,7 @@ use crate::{
     cfg::{config::Config, enums::Digest},
     models::{
         common::{BasicHeaderSegment, HEADER_LEN},
+        data_fromat::{compute_data_digest, pad_len},
         identifiers::Itt,
         parse::Pdu,
     },
@@ -102,31 +104,30 @@ impl Transport {
     pub(super) async fn read_pdu(&self, scratch: &mut BytesMut) -> Result<IncomingPdu> {
         #[cfg(feature = "profiling-puffin")]
         profiling::scope!("read_pdu");
-        scratch.clear();
-        scratch.resize(HEADER_LEN, 0);
+        let mut bhs = [0; HEADER_LEN];
         let mut reader = self.reader.lock().await;
-        self.read_exact(&mut reader, &mut scratch[..HEADER_LEN], "read header")
-            .await?;
+        io_with_timeout(
+            "read header",
+            reader.read_exact(&mut bhs),
+            self.timeout,
+            &self.cancel,
+        )
+        .await?;
 
-        // Validate the header before trusting its ITT or DataSegmentLength.
-        // Without markers a corrupt header cannot be resynchronized safely.
-        let mut prefix = HEADER_LEN;
-        if self.erl1 && self.header_digest && scratch[0] & 0x3f != 0x23 {
-            let end = HEADER_LEN + 4 * usize::from(scratch[4]);
-            prefix = end + 4;
-            scratch.resize(prefix, 0);
-            self.read_exact(
-                &mut reader,
-                &mut scratch[HEADER_LEN..],
-                "read header digest",
-            )
-            .await?;
+        // Read into spare capacity, keeping the BHS out of the owned payload.
+        scratch.clear();
+        if self.erl1 && self.header_digest && bhs[0] & 0x3f != 0x23 {
+            let end = 4 * usize::from(bhs[4]);
+            self.read_until(&mut reader, scratch, end + 4, "read header digest")
+                .await?;
             anyhow::ensure!(
-                crc32c::crc32c(&scratch[..end]).to_le_bytes() == scratch[end..],
+                crc32c::crc32c_append(crc32c::crc32c(&bhs), &scratch[..end])
+                    .to_le_bytes()
+                    == scratch[end..],
                 "HeaderDigest mismatch"
             );
         }
-        let header = Pdu::from_bhs_bytes(&mut scratch[..HEADER_LEN])?;
+        let header = Pdu::from_bhs_bytes(&mut bhs)?;
         debug!("RECV BHS: {header:?}");
         let itt = header.get_initiator_task_tag();
         let unsolicited_nop =
@@ -140,21 +141,26 @@ impl Transport {
         let total_length = data_length
             + header.get_header_diggest(self.header_digest)
             + data_digest_length;
-        scratch.resize(total_length, 0);
-        if total_length > prefix {
-            self.read_exact(&mut reader, &mut scratch[prefix..], "read payload")
+        let size = total_length - HEADER_LEN;
+        let payload = if size == 0 {
+            Bytes::new()
+        } else {
+            self.read_until(&mut reader, scratch, size, "read payload")
                 .await?;
-        }
-
-        let mut header = [0; HEADER_LEN];
-        header.copy_from_slice(&scratch[..HEADER_LEN]);
-        let bytes = scratch.split_to(total_length).freeze();
+            // Transfer large buffers outright so a single Data-In can become
+            // the caller's Vec without sharing storage with the next frame.
+            if size >= 4096 {
+                std::mem::take(scratch).freeze()
+            } else {
+                scratch.split().freeze()
+            }
+        };
         Ok(IncomingPdu {
             itt,
             unsolicited_nop,
             pdu: RawPdu {
-                header,
-                payload: bytes.slice(HEADER_LEN..),
+                header: bhs,
+                payload,
             },
         })
     }
@@ -189,20 +195,76 @@ impl Transport {
                 }
             }
         }
-        self.write_all(&mut writer, &header, "write header").await?;
         if let Some((ahs, crc)) = digest {
-            if ahs > 0 {
-                self.write_all(&mut writer, &data[..ahs], "write AHS")
-                    .await?;
-            }
-            self.write_all(&mut writer, &crc, "write header digest")
-                .await?;
+            let extra = &data[..ahs];
             data = &data[ahs + 4..];
+            self.write_parts(&mut writer, &[&header, extra, &crc, data])
+                .await
+        } else if data.is_empty() {
+            io_with_timeout(
+                "write header",
+                writer.write_all(&header),
+                self.timeout,
+                &self.cancel,
+            )
+            .await
+        } else {
+            self.write_parts(&mut writer, &[&header, data]).await
         }
-        if !data.is_empty() {
-            self.write_all(&mut writer, data, "write data").await?;
+    }
+
+    /// Data-Out has no AHS. Borrow the original WRITE buffer through the
+    /// entire send, including partial writes, padding and optional digests.
+    pub(super) async fn write_data_out(
+        &self,
+        mut header: [u8; HEADER_LEN],
+        data: &[u8],
+        ack: Option<&AtomicU32>,
+    ) -> Result<()> {
+        let pad = pad_len(data.len());
+        let mut trailer = [0; 7];
+        let mut end = pad;
+        if self.data_digest {
+            end += 4;
+            trailer[pad..end].copy_from_slice(&compute_data_digest(data).to_le_bytes());
         }
-        Ok(())
+        let mut writer = self.writer.lock().await;
+        if let Some(ack) = ack {
+            header[28..32].copy_from_slice(&ack.load(Ordering::SeqCst).to_be_bytes());
+        }
+        let digest = self
+            .header_digest
+            .then(|| crc32c::crc32c(&header).to_le_bytes());
+        self.write_parts(
+            &mut writer,
+            &[
+                &header,
+                digest.as_ref().map_or(&[], |d| d.as_slice()),
+                data,
+                &trailer[..end],
+            ],
+        )
+        .await
+    }
+
+    async fn write_parts<const N: usize>(
+        &self,
+        writer: &mut OwnedWriteHalf,
+        parts: &[&[u8]; N],
+    ) -> Result<()> {
+        let send = async {
+            let mut slices = parts.map(IoSlice::new);
+            let mut remaining = slices.as_mut_slice();
+            while !remaining.is_empty() {
+                let sent = writer.write_vectored(remaining).await?;
+                if sent == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                IoSlice::advance_slices(&mut remaining, sent);
+            }
+            Ok(())
+        };
+        io_with_timeout("write PDU", send, self.timeout, &self.cancel).await
     }
 
     pub(super) async fn half_close_writes(&self) -> Result<()> {
@@ -210,23 +272,27 @@ impl Transport {
         Ok(())
     }
 
-    async fn read_exact(
+    async fn read_until(
         &self,
         reader: &mut OwnedReadHalf,
-        buf: &mut [u8],
+        buf: &mut BytesMut,
+        size: usize,
         label: &'static str,
     ) -> Result<()> {
-        io_with_timeout(label, reader.read_exact(buf), self.timeout, &self.cancel)
-            .await?;
-        Ok(())
-    }
-
-    async fn write_all(
-        &self,
-        writer: &mut OwnedWriteHalf,
-        buf: &[u8],
-        label: &'static str,
-    ) -> Result<()> {
-        io_with_timeout(label, writer.write_all(buf), self.timeout, &self.cancel).await
+        if buf.len() >= size {
+            return Ok(());
+        }
+        let missing = size - buf.len();
+        buf.reserve(missing);
+        let read = async {
+            let mut limited = reader.take(missing as u64);
+            while limited.limit() != 0 {
+                if limited.read_buf(buf).await? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            Ok(())
+        };
+        io_with_timeout(label, read, self.timeout, &self.cancel).await
     }
 }

@@ -27,10 +27,7 @@ use crate::{
             response::ScsiCommandResponse,
         },
         common::{Builder, HEADER_LEN, SendingData},
-        data::{
-            request::{ScsiDataOut, ScsiDataOutBuilder},
-            sense_data::SenseData,
-        },
+        data::{request::ScsiDataOutBuilder, sense_data::SenseData},
         data_fromat::{PduRequest, PduResponse},
         identifiers::{Itt, IttGen, Lun, Ttt},
         ready_2_transfer::response::ReadyToTransfer,
@@ -147,8 +144,8 @@ impl Start {
         io: &mut Exchange,
         first_burst: usize,
     ) -> Result<u32> {
-        let _submission = ctx.conn.begin_submission().await;
-        let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        let submission = ctx.conn.begin_command(&ctx.cmd_sn).await;
+        let cmd_sn = submission.cmd_sn;
         Self::transmit(ctx, io, first_burst, cmd_sn, false).await?;
         Ok(cmd_sn)
     }
@@ -248,7 +245,7 @@ async fn send_window(
 
     for (data_sn, chunk) in ctx.payload[offset..end].chunks(mrdsl).enumerate() {
         let off = offset + data_sn * mrdsl;
-        let header = ScsiDataOutBuilder::new()
+        let mut header = ScsiDataOutBuilder::new()
             .lun(lun)
             .initiator_task_tag(ctx.itt.get())
             .target_transfer_tag(ttt)
@@ -256,18 +253,8 @@ async fn send_window(
             .buffer_offset(off as u32)
             .data_sn(data_sn as u32);
 
-        header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
-
-        let mut pdu = PduRequest::<ScsiDataOut>::new_request(ctx.buf, &ctx.conn.cfg);
-
-        let h = pdu.header_view_mut()?;
-        if off + chunk.len() == end {
-            h.set_final_bit();
-        } else {
-            h.set_continue_bit();
-        }
-        pdu.append_data(chunk)?;
-        io.send_data(pdu).await?;
+        header.header.flags.set_fin(off + chunk.len() == end);
+        io.send_data(header.header, chunk).await?;
     }
     Ok(len)
 }

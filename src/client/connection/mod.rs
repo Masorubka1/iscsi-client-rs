@@ -7,10 +7,14 @@ mod read;
 mod recovery;
 pub(crate) use recovery::SnackRejected;
 mod state;
+mod submission;
 mod write;
 
 use std::{
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -116,6 +120,13 @@ impl ClientConnection {
         });
 
         Ok(conn)
+    }
+
+    pub(crate) async fn begin_command(
+        &self,
+        next: &AtomicU32,
+    ) -> submission::Submission<impl Send + use<>> {
+        submission::Submission::new(self.begin_submission().await, next)
     }
 
     /// Acquire before allocating CmdSN and hold through registration of the

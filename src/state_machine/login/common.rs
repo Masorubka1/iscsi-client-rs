@@ -5,12 +5,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use std::{collections::HashMap, marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, sync::Arc};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::debug;
 
+use super::text::parse_login_text_map;
 use crate::{
     cfg::config::{AuthConfig, Config, operational_keys},
     client::{Exchange, client::ClientConnection},
@@ -211,30 +212,6 @@ impl<'ctx> StateMachineCtx<LoginCtx<'ctx>, PduResponse<LoginResponse>>
         run(self, initial).await?;
         self.last_response.take().context("no last response in ctx")
     }
-}
-
-fn parse_login_text_map(data: &[u8]) -> Result<HashMap<String, Vec<String>>> {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    for entry in data.split(|b| *b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let entry_str = std::str::from_utf8(entry)
-            .context("login response contains invalid UTF-8 text")?;
-        let (key, value) = entry_str.split_once('=').ok_or_else(|| {
-            anyhow!("login response entry '{entry_str}' is missing '=' separator")
-        })?;
-        let value = value.trim().to_string();
-        if value == "NotUnderstood" {
-            warn!("{}={}", key.to_string(), value);
-            continue;
-        }
-
-        map.entry(key.to_string())
-            .or_default()
-            .push(value.trim().to_string());
-    }
-    Ok(map)
 }
 
 /// Ensures that the target accepted every operational key/value requested in

@@ -8,8 +8,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[path = "request_token.rs"]
+mod request_token;
 use anyhow::{Context, Result, bail, ensure};
 use dashmap::{DashMap, mapref::entry::Entry};
+use request_token::RequestToken;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -26,17 +29,9 @@ pub struct TaskAborted {
 
 #[derive(Debug)]
 struct Route {
-    aborted: Arc<AtomicBool>,
+    token: RequestToken,
     sender: mpsc::Sender<RawPdu>,
     task: Option<(Lun, CmdSn)>,
-}
-
-impl Route {
-    fn matches(&self, sender: &mpsc::WeakSender<RawPdu>) -> bool {
-        sender
-            .upgrade()
-            .is_some_and(|tx| self.sender.same_channel(&tx))
-    }
 }
 
 /// Identity of a sent, non-immediate SCSI command on this connection.
@@ -44,18 +39,17 @@ pub(in crate::client) struct TaskRef {
     pub lun: Lun,
     pub cmd_sn: CmdSn,
     itt: Itt,
-    sender: mpsc::WeakSender<RawPdu>,
+    token: RequestToken,
 }
 
-/// The only receiver for one exchange. Neither weak reference keeps a
+/// The only receiver for one exchange. The token does not keep a
 /// connection or a response channel alive after shutdown.
 #[derive(Debug)]
 #[must_use = "dropping the request unregisters its ITT"]
 pub(crate) struct PendingRequest {
-    aborted: Arc<AtomicBool>,
+    token: RequestToken,
     itt: Itt,
     receiver: mpsc::Receiver<RawPdu>,
-    sender: mpsc::WeakSender<RawPdu>,
     registry: Weak<PendingRequests>,
 }
 
@@ -64,7 +58,7 @@ impl PendingRequest {
     pub(in crate::client) fn mark_sent(&self, lun: Lun, cmd_sn: CmdSn) {
         if let Some(registry) = self.registry.upgrade()
             && let Some(mut route) = registry.senders.get_mut(&self.itt)
-            && route.matches(&self.sender)
+            && route.token.matches(&self.token)
         {
             route.task = Some((lun, cmd_sn));
         }
@@ -73,9 +67,7 @@ impl PendingRequest {
     pub(in crate::client) async fn recv(&mut self) -> Result<RawPdu> {
         match self.receiver.recv().await {
             Some(pdu) => Ok(pdu),
-            None if self.aborted.load(Ordering::Relaxed) => {
-                Err(TaskAborted { itt: self.itt }.into())
-            },
+            None if self.token.aborted() => Err(TaskAborted { itt: self.itt }.into()),
             None => bail!("connection closed before response"),
         }
     }
@@ -87,7 +79,7 @@ impl Drop for PendingRequest {
             // An old handle must never unregister a replacement after abort_all.
             registry
                 .senders
-                .remove_if(&self.itt, |_, route| route.matches(&self.sender));
+                .remove_if(&self.itt, |_, route| route.token.matches(&self.token));
         }
     }
 }
@@ -120,18 +112,16 @@ impl PendingRequests {
             Entry::Vacant(entry) => entry,
         };
         let (tx, receiver) = mpsc::channel(self.response_queue_capacity);
-        let sender = tx.downgrade();
-        let aborted = Arc::new(AtomicBool::new(false));
+        let token = RequestToken::default();
         entry.insert(Route {
-            aborted: aborted.clone(),
+            token: token.clone(),
             sender: tx,
             task: None,
         });
         Ok(PendingRequest {
-            aborted,
+            token,
             itt,
             receiver,
-            sender,
             registry: Arc::downgrade(self),
         })
     }
@@ -146,7 +136,7 @@ impl PendingRequests {
             lun,
             cmd_sn,
             itt,
-            sender: route.sender.downgrade(),
+            token: route.token.clone(),
         })
     }
 
@@ -154,7 +144,7 @@ impl PendingRequests {
     pub(in crate::client) fn complete_reset(&self, lun: Lun) {
         self.senders.retain(|_, route| {
             if route.task.is_some_and(|(task_lun, _)| task_lun == lun) {
-                route.aborted.store(true, Ordering::Relaxed);
+                route.token.abort();
                 return false;
             }
             true
@@ -166,10 +156,10 @@ impl PendingRequests {
     pub(in crate::client) fn complete_abort(&self, task: TaskRef) {
         if let Some((_, route)) = self
             .senders
-            .remove_if(&task.itt, |_, route| route.matches(&task.sender))
+            .remove_if(&task.itt, |_, route| route.token.matches(&task.token))
         {
             // Publish the reason before dropping the sender and waking the receiver.
-            route.aborted.store(true, Ordering::Relaxed);
+            route.token.abort();
         }
     }
 

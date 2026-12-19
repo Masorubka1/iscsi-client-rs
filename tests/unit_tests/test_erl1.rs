@@ -622,3 +622,48 @@ async fn corrupt_async_notification_is_recovered_before_advancing_status() -> Re
     ctx.conn.kill_now();
     Ok(())
 }
+
+#[tokio::test]
+async fn data_out_pads_each_unaligned_segment_before_digest() -> Result<()> {
+    let (ctx, mut peer) = setup_with(1, |cfg| {
+        cfg.login.flow.max_recv_data_segment_length = 513;
+    })
+    .await?;
+    let mut write = write_ctx(&ctx);
+    let cancel = CancellationToken::new();
+    let target = async {
+        header(&mut peer).await?;
+        peer.write_all(&response(
+            0x31,
+            42,
+            11,
+            |h| {
+                h[8..16].copy_from_slice(&LUN.to_be_bytes());
+                h[20..24].copy_from_slice(&TTT.to_be_bytes());
+                h[44..48].copy_from_slice(&1024u32.to_be_bytes());
+            },
+            &[],
+        ))
+        .await?;
+        for (sn, len) in [513usize, 511].into_iter().enumerate() {
+            let h = header(&mut peer).await?;
+            assert_eq!(h[1], if sn == 0 { 0 } else { 0x80 });
+            assert_eq!(&h[5..8], &(len as u32).to_be_bytes()[1..]);
+            assert_eq!(&h[36..40], &(sn as u32).to_be_bytes());
+            assert_eq!(&h[40..44], &((sn * 513) as u32).to_be_bytes());
+            let buf = read_payload(&mut peer, len.next_multiple_of(4)).await?;
+            assert!(buf[len..].iter().all(|&b| b == 0));
+            for (i, &byte) in buf[..len].iter().enumerate() {
+                assert_eq!(byte, if sn * 513 + i < 512 { 3 } else { 4 });
+            }
+        }
+        peer.write_all(&status(42, 11)).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(2), async {
+        tokio::try_join!(write.execute(&cancel), target)
+    })
+    .await??;
+    ctx.conn.kill_now();
+    Ok(())
+}

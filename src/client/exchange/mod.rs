@@ -107,8 +107,12 @@ impl Exchange {
         self.active.as_mut().context("no active exchange")
     }
 
-    pub(crate) async fn send_data(&mut self, pdu: PduRequest<ScsiDataOut>) -> Result<()> {
-        self.request()?.conn.send(pdu).await
+    pub(crate) async fn send_data(
+        &mut self,
+        pdu: ScsiDataOut,
+        chunk: &[u8],
+    ) -> Result<()> {
+        self.request()?.conn.send_data_out(pdu, chunk).await
     }
 
     pub(crate) async fn recv_raw<T: BasicHeaderSegment + Debug>(
