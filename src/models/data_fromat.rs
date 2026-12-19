@@ -29,7 +29,7 @@ pub(crate) struct DataDigestMismatch(&'static str);
 pub trait ZeroCopyType: KnownLayout + Immutable + IntoBytes + ZFromBytes {}
 
 #[inline]
-fn pad_len(n: usize) -> usize {
+pub(crate) fn pad_len(n: usize) -> usize {
     (4 - (n % 4)) % 4
 }
 
@@ -60,7 +60,7 @@ fn compute_header_digest(bhs: &[u8], ahs: &[u8]) -> u32 {
 }
 
 #[inline]
-fn compute_data_digest(data: &[u8]) -> u32 {
+pub(crate) fn compute_data_digest(data: &[u8]) -> u32 {
     crc32c_with_padding(&[data], pad_len(data.len()))
 }
 
@@ -436,6 +436,15 @@ where
 impl<T> PDUWithData<T, Bytes>
 where T: BasicHeaderSegment + FromBytes + ZeroCopyType
 {
+    /// Move a verified data segment out of its frame, excluding padding and
+    /// digests.
+    pub(crate) fn into_data(self) -> Result<Vec<u8>> {
+        let data = self.data()?;
+        let bytes = self.payload.slice_ref(data);
+        drop(self);
+        Ok(bytes.into())
+    }
+
     /// Parses the PDU payload from an immutable buffer, verifying digests.
     pub fn parse_with_buff(&mut self, buf: &Bytes) -> Result<()> {
         let tn = type_name::<T>();

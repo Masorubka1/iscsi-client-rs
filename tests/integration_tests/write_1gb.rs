@@ -175,6 +175,7 @@ async fn write10_read10_1_gib_plain_pool_multi_tsih_mcs() -> Result<()> {
     let per_worker_blocks = (need_blocks_total + n_workers - 1) / n_workers;
 
     // ===================== Parallel Write =====================
+    let started = std::time::Instant::now();
     let mut write_handles = Vec::with_capacity(n_workers);
     for (widx, (tsih, cid)) in workers.iter().copied().enumerate() {
         let pool_cl = pool.clone();
@@ -220,8 +221,14 @@ async fn write10_read10_1_gib_plain_pool_multi_tsih_mcs() -> Result<()> {
     for h in write_handles {
         h.await.expect("join write task")?;
     }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "WRITE + pattern generation: {elapsed:?}, {:.1} MiB/s",
+        1024.0 / elapsed.as_secs_f64()
+    );
 
     // ===================== Parallel read + verify =====================
+    let started = std::time::Instant::now();
     let mut read_handles = Vec::with_capacity(n_workers);
     for (widx, (tsih, cid)) in workers.iter().copied().enumerate() {
         let pool_cl = pool.clone();
@@ -276,6 +283,11 @@ async fn write10_read10_1_gib_plain_pool_multi_tsih_mcs() -> Result<()> {
     for h in read_handles {
         h.await.expect("join read task")?;
     }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "READ + verification: {elapsed:?}, {:.1} MiB/s",
+        1024.0 / elapsed.as_secs_f64()
+    );
 
     pool.shutdown_gracefully(Duration::from_secs(10)).await?;
 

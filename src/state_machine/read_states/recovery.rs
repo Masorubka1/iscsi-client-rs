@@ -99,6 +99,7 @@ impl Recovery {
             Err(error) if error.is::<DataDigestMismatch>() => false,
             Err(error) => return Err(error),
         };
+        drop(data);
         let h = pdu.header_view()?;
         let sn = h.data_sn.get();
         if h.flags.s() && valid && self.tag == 0 {
@@ -160,13 +161,18 @@ impl Recovery {
         loop {
             let header = pdu.header_view()?;
             let exp_stat_sn = ctx.exp_stat_sn.load(Ordering::SeqCst);
-            let done = ctx.append_data(&pdu)?;
+            let stat_sn = header.stat_sn_or_rsvd.get();
+            let ack = header
+                .flags
+                .ack()
+                .then(|| (header.lun.get(), header.target_transfer_tag.get()));
+            let done = ctx.append_owned(pdu)?;
             self.next += 1;
-            if header.flags.ack() {
-                let ttt = Ttt::new(header.target_transfer_tag.get())?;
+            if let Some((lun, tag)) = ack {
+                let ttt = Ttt::new(tag)?;
                 ctx.conn
                     .send_snack(SnackRequest::data_ack(
-                        header.lun.get().into(),
+                        lun.into(),
                         ttt,
                         self.next,
                         exp_stat_sn,
@@ -179,8 +185,7 @@ impl Recovery {
                     self.next == self.covered && self.end.is_none(),
                     "premature Data-In status"
                 );
-                ctx.conn
-                    .complete_status(&ctx.exp_stat_sn, header.stat_sn_or_rsvd.get());
+                ctx.conn.complete_status(&ctx.exp_stat_sn, stat_sn);
                 return Ok(true);
             }
             let Some(next) = self.buffered.remove(&self.next) else {

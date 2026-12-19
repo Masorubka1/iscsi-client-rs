@@ -13,7 +13,10 @@ use crate::{
         exchange::PendingRequest, pdu_connection::ToBytes, transport::is_timeout_error,
     },
     models::{
-        common::HEADER_LEN, data_fromat::PduRequest, identifiers::Itt,
+        common::{BasicHeaderSegment, HEADER_LEN},
+        data::request::ScsiDataOut,
+        data_fromat::PduRequest,
+        identifiers::Itt,
         logout::request::LogoutRequest,
     },
 };
@@ -44,14 +47,37 @@ impl ClientConnection {
         self.transport
             .write_pdu(header, &data, self.recovery.get().map(|w| w.ack.as_ref()))
             .await
-            .map_err(|error| {
-                if self.erl1() {
-                    self.poison(format!("failed to send PDU: {error}"));
-                } else if is_timeout_error(&error) {
-                    self.poison(format!("write PDU timeout: {error}"));
-                }
-                error
-            })
+            .inspect_err(|error| self.write_error(error))
+    }
+
+    pub(in crate::client) async fn send_data_out(
+        &self,
+        mut pdu: ScsiDataOut,
+        chunk: &[u8],
+    ) -> Result<()> {
+        self.ensure_active()?;
+        anyhow::ensure!(
+            !chunk.is_empty()
+                && chunk.len() <= 0xff_ffff
+                && chunk.len()
+                    <= self.cfg.login.flow.max_recv_data_segment_length as usize,
+            "invalid Data-Out length"
+        );
+        pdu.set_data_length_bytes(chunk.len() as u32);
+        let mut header = [0; HEADER_LEN];
+        pdu.to_bhs_bytes(&mut header)?;
+        self.transport
+            .write_data_out(header, chunk, self.recovery.get().map(|w| w.ack.as_ref()))
+            .await
+            .inspect_err(|error| self.write_error(error))
+    }
+
+    fn write_error(&self, error: &anyhow::Error) {
+        if self.erl1() {
+            self.poison(format!("failed to send PDU: {error}"));
+        } else if is_timeout_error(error) {
+            self.poison(format!("write PDU timeout: {error}"));
+        }
     }
 
     pub(crate) async fn send_request(
