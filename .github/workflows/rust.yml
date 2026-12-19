@@ -93,7 +93,8 @@ jobs:
       - *fetch-cargo
 
       - name: Run tests
-        run: cargo test --offline --tests unit --no-fail-fast --verbose
+        # internal_tests loads integration tests that require a live target.
+        run: cargo test --locked --offline --lib --test unit --no-fail-fast -- --skip 'internal_tests::'
 
   loom:
     name: Loom concurrency models
