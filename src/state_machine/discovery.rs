@@ -3,16 +3,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use std::{marker::PhantomData, pin::Pin, sync::Arc};
+use std::{marker::PhantomData, sync::Arc};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use rand::RngExt;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    cfg::config::{AuthConfig, Config},
-    client::client::ClientConnection,
+    cfg::config::Config,
+    client::{Exchange, client::ClientConnection},
     models::{
         common::{Builder, HEADER_LEN},
         data_fromat::PduRequest,
@@ -28,7 +28,7 @@ use crate::{
         },
     },
     state_machine::{
-        common::{StateMachine, StateMachineCtx, Transition},
+        common::{StateMachine, StateMachineCtx, Transition, run},
         login::common::LoginCtx,
     },
 };
@@ -166,240 +166,163 @@ pub enum DiscoveryStates {
     Logout(Logout),
 }
 
-type DiscoveryStep = Transition<DiscoveryStates, Result<()>>;
+type DiscoveryStep = Result<Transition<DiscoveryStates>>;
 
 // ═══ Connect ═══════════════════════════════════════════════════════════════
 
-impl<'ctx> StateMachine<DiscoveryCtx<'ctx>, DiscoveryStep> for Connect {
-    type StepResult<'a>
-        = Pin<Box<dyn std::future::Future<Output = DiscoveryStep> + Send + 'a>>
-    where
-        Self: 'a,
-        DiscoveryCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut DiscoveryCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            debug!(
-                "Discovery: connecting to {}",
-                ctx.cfg.login.transport.target_address
-            );
-            let conn = match ClientConnection::connect(
-                ctx.cfg.clone(),
-                ctx.cancel.clone(),
-            )
+impl StateMachine<DiscoveryCtx<'_>, DiscoveryStep> for Connect {
+    async fn step(
+        &self,
+        ctx: &mut DiscoveryCtx<'_>,
+        _io: &mut Exchange,
+    ) -> DiscoveryStep {
+        debug!(
+            "Discovery: connecting to {}",
+            ctx.cfg.login.transport.target_address
+        );
+        let conn = ClientConnection::connect(ctx.cfg.clone(), ctx.cancel.clone())
             .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    return Transition::Done(Err(anyhow!(
-                        "discovery connect failed: {e}"
-                    )));
-                },
-            };
-            ctx.conn = Some(conn);
-            Transition::Next(DiscoveryStates::Login(Login), Ok(()))
-        })
+            .context("discovery connect failed")?;
+        ctx.conn = Some(conn);
+        Ok(Transition::Next(DiscoveryStates::Login(Login)))
     }
 }
 
-// ═══ Login (via LoginCtx — plain, discovery session) ═════════════════════
+// ═══ Login (discovery session) ═════════════════════
 
-impl<'ctx> StateMachine<DiscoveryCtx<'ctx>, DiscoveryStep> for Login {
-    type StepResult<'a>
-        = Pin<Box<dyn std::future::Future<Output = DiscoveryStep> + Send + 'a>>
-    where
-        Self: 'a,
-        DiscoveryCtx<'ctx>: 'a;
+impl StateMachine<DiscoveryCtx<'_>, DiscoveryStep> for Login {
+    async fn step(
+        &self,
+        ctx: &mut DiscoveryCtx<'_>,
+        _io: &mut Exchange,
+    ) -> DiscoveryStep {
+        let conn = ctx.conn.as_ref().context("no connection")?;
 
-    fn step<'a>(&'a self, ctx: &'a mut DiscoveryCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let conn = match ctx.conn.as_ref() {
-                Some(c) => Arc::clone(c),
-                None => return Transition::Done(Err(anyhow!("no connection"))),
-            };
+        let login_pdu =
+            LoginCtx::login(conn, ctx.isid, Cid::ZERO, Tsih::NONE, &ctx.cancel)
+                .await
+                .context("discovery login failed")?;
+        let hdr = login_pdu.header_view()?;
+        debug!("Discovery login complete — TSIH={}", hdr.tsih.get());
 
-            let mut login_ctx =
-                LoginCtx::new(Arc::clone(&conn), ctx.isid, Cid::ZERO, Tsih::NONE);
-            match &conn.cfg.login.auth {
-                AuthConfig::Chap(_) => login_ctx.set_chap_login(),
-                AuthConfig::None => login_ctx.set_plain_login(),
-            }
+        // RFC 7143 § 6.4: Discovery sessions keep CmdSN=0 / ExpStatSN=0
+        ctx.cmd_sn = 0;
+        ctx.exp_stat_sn = 0;
 
-            let login_pdu = match login_ctx.execute(&ctx.cancel).await {
-                Ok(pdu) => pdu,
-                Err(e) => {
-                    return Transition::Done(Err(anyhow!("discovery login failed: {e}")));
-                },
-            };
-
-            let hdr = match login_pdu.header_view() {
-                Ok(h) => h,
-                Err(e) => return Transition::Done(Err(e)),
-            };
-
-            debug!("Discovery login complete — TSIH={}", hdr.tsih.get());
-
-            // RFC 7143 § 6.4: Discovery sessions keep CmdSN=0 / ExpStatSN=0
-            ctx.cmd_sn = 0;
-            ctx.exp_stat_sn = 0;
-
-            Transition::Next(DiscoveryStates::SendTargets(SendTargets), Ok(()))
-        })
+        Ok(Transition::Next(DiscoveryStates::SendTargets(SendTargets)))
     }
 }
 
 // ═══ SendTargets ═══════════════════════════════════════════════════════════
 
-impl<'ctx> StateMachine<DiscoveryCtx<'ctx>, DiscoveryStep> for SendTargets {
-    type StepResult<'a>
-        = Pin<Box<dyn std::future::Future<Output = DiscoveryStep> + Send + 'a>>
-    where
-        Self: 'a,
-        DiscoveryCtx<'ctx>: 'a;
+impl StateMachine<DiscoveryCtx<'_>, DiscoveryStep> for SendTargets {
+    async fn step(&self, ctx: &mut DiscoveryCtx<'_>, io: &mut Exchange) -> DiscoveryStep {
+        let conn = ctx.conn.as_ref().context("no connection")?;
 
-    fn step<'a>(&'a self, ctx: &'a mut DiscoveryCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let conn = match ctx.conn.as_ref() {
-                Some(c) => Arc::clone(c),
-                None => return Transition::Done(Err(anyhow!("no connection"))),
-            };
+        let header = TextRequestBuilder::new()
+            .immediate()
+            .lun(0)
+            .initiator_task_tag(ctx.itt)
+            .target_task_tag(TextRequest::DEFAULT_TAG)
+            .cmd_sn(ctx.cmd_sn)
+            .exp_stat_sn(ctx.exp_stat_sn);
 
-            let header = TextRequestBuilder::new()
-                .immediate()
-                .lun(0)
-                .initiator_task_tag(ctx.itt)
-                .target_task_tag(TextRequest::DEFAULT_TAG)
-                .cmd_sn(ctx.cmd_sn)
-                .exp_stat_sn(ctx.exp_stat_sn);
+        header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
 
-            if let Err(e) = header.header.to_bhs_bytes(ctx.buf.as_mut_slice()) {
-                return Transition::Done(Err(e));
-            }
+        let mut builder = PduRequest::<TextRequest>::new_request(ctx.buf, &conn.cfg);
+        builder.append_data(b"SendTargets=All\0".as_slice())?;
 
-            let mut builder = PduRequest::<TextRequest>::new_request(ctx.buf, &conn.cfg);
-            if let Err(e) = builder.append_data(b"SendTargets=All\0".as_slice()) {
-                return Transition::Done(Err(e));
-            }
+        let itt = ctx.itt;
+        io.start(conn, itt, builder).await?;
 
-            let itt = ctx.itt;
-            if let Err(e) = conn.send_request(itt, builder).await {
-                return Transition::Done(Err(e));
-            }
+        debug!("Discovery: sent SendTargets=All (ITT={itt})");
 
-            debug!("Discovery: sent SendTargets=All (ITT={itt})");
-
-            Transition::Next(DiscoveryStates::Collect(Collect), Ok(()))
-        })
+        Ok(Transition::Next(DiscoveryStates::Collect(Collect)))
     }
 }
 
 // ═══ Collect ═══════════════════════════════════════════════════════════════
 
-impl<'ctx> StateMachine<DiscoveryCtx<'ctx>, DiscoveryStep> for Collect {
-    type StepResult<'a>
-        = Pin<Box<dyn std::future::Future<Output = DiscoveryStep> + Send + 'a>>
-    where
-        Self: 'a,
-        DiscoveryCtx<'ctx>: 'a;
+impl StateMachine<DiscoveryCtx<'_>, DiscoveryStep> for Collect {
+    async fn step(&self, ctx: &mut DiscoveryCtx<'_>, io: &mut Exchange) -> DiscoveryStep {
+        let mut all_data: Vec<u8> = Vec::new();
 
-    fn step<'a>(&'a self, ctx: &'a mut DiscoveryCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let conn = match ctx.conn.as_ref() {
-                Some(c) => Arc::clone(c),
-                None => return Transition::Done(Err(anyhow!("no connection"))),
-            };
+        loop {
+            let (mut pdu, data) = io
+                .recv_raw::<TextResponse>()
+                .await
+                .context("discovery text response read")?;
+            let is_final = pdu
+                .header_view()
+                .map(|h| h.flags.get_final_bit())
+                .unwrap_or(false);
 
-            let mut all_data: Vec<u8> = Vec::new();
+            let _ = pdu.parse_with_buff(&data);
 
-            loop {
-                let (mut pdu, data) =
-                    match conn.read_response_raw::<TextResponse>(ctx.itt).await {
-                        Ok((p, d)) => (p, d),
-                        Err(e) => {
-                            return Transition::Done(Err(anyhow!(
-                                "discovery text response read: {e}"
-                            )));
-                        },
-                    };
+            all_data.extend_from_slice(data.as_ref());
 
-                let is_final = pdu
-                    .header_view()
-                    .map(|h| h.flags.get_final_bit())
-                    .unwrap_or(false);
-
-                let _ = pdu.parse_with_buff(&data);
-
-                all_data.extend_from_slice(data.as_ref());
-
-                if is_final {
-                    break;
-                }
+            if is_final {
+                break;
             }
+        }
 
-            debug!(
-                "Discovery: received {} bytes of SendTargets response",
-                all_data.len()
-            );
+        debug!(
+            "Discovery: received {} bytes of SendTargets response",
+            all_data.len()
+        );
 
-            ctx.results = DiscoveryCtx::parse_send_targets_response(&all_data);
+        io.finish();
+        ctx.results = DiscoveryCtx::parse_send_targets_response(&all_data);
 
-            debug!("Discovery: parsed {} target(s)", ctx.results.len());
+        debug!("Discovery: parsed {} target(s)", ctx.results.len());
 
-            let next = ctx.itt.get().wrapping_add(1);
-            ctx.itt = match Itt::new(next) {
-                Ok(itt) => itt,
-                Err(e) => return Transition::Stay(Err(e)),
-            };
-
-            Transition::Next(DiscoveryStates::Logout(Logout), Ok(()))
-        })
+        let next = ctx.itt.get().wrapping_add(1);
+        ctx.itt = Itt::new(next)?;
+        Ok(Transition::Next(DiscoveryStates::Logout(Logout)))
     }
 }
 
 // ═══ Logout ════════════════════════════════════════════════════════════════
 
-impl<'ctx> StateMachine<DiscoveryCtx<'ctx>, DiscoveryStep> for Logout {
-    type StepResult<'a>
-        = Pin<Box<dyn std::future::Future<Output = DiscoveryStep> + Send + 'a>>
-    where
-        Self: 'a,
-        DiscoveryCtx<'ctx>: 'a;
+impl StateMachine<DiscoveryCtx<'_>, DiscoveryStep> for Logout {
+    async fn step(&self, ctx: &mut DiscoveryCtx<'_>, io: &mut Exchange) -> DiscoveryStep {
+        let conn = ctx.conn.as_ref().context("no connection")?;
 
-    fn step<'a>(&'a self, ctx: &'a mut DiscoveryCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let conn = match ctx.conn.as_ref() {
-                Some(c) => Arc::clone(c),
-                None => return Transition::Done(Err(anyhow!("no connection"))),
-            };
+        let header =
+            LogoutRequestBuilder::new(LogoutReason::CloseSession, ctx.itt, Cid::ZERO)
+                .cmd_sn(ctx.cmd_sn)
+                .exp_stat_sn(ctx.exp_stat_sn);
 
-            let header =
-                LogoutRequestBuilder::new(LogoutReason::CloseSession, ctx.itt, Cid::ZERO)
-                    .cmd_sn(ctx.cmd_sn)
-                    .exp_stat_sn(ctx.exp_stat_sn);
+        header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
 
-            if let Err(e) = header.header.to_bhs_bytes(ctx.buf.as_mut_slice()) {
-                return Transition::Done(Err(e));
-            }
+        let builder = PduRequest::<LogoutRequest>::new_request(ctx.buf, &conn.cfg);
 
-            let builder = PduRequest::<LogoutRequest>::new_request(ctx.buf, &conn.cfg);
+        io.logout(conn, ctx.itt, builder).await?;
 
-            if let Err(e) = conn.send_request(ctx.itt, builder).await {
-                return Transition::Done(Err(e));
-            }
+        match io.recv::<LogoutResponse>().await {
+            Ok(_) => debug!("Discovery logout complete"),
+            Err(e) => debug!("Discovery logout response: {e} (ignored)"),
+        }
 
-            match conn.read_response::<LogoutResponse>(ctx.itt).await {
-                Ok(_) => debug!("Discovery logout complete"),
-                Err(e) => debug!("Discovery logout response: {e} (ignored)"),
-            }
+        conn.kill_now();
 
-            conn.kill_now();
-
-            Transition::Done(Ok(()))
-        })
+        Ok(Transition::Done)
     }
 }
 
 // ═══ StateMachineCtx ═══════════════════════════════════════════════════════
+
+impl StateMachine<DiscoveryCtx<'_>, DiscoveryStep> for DiscoveryStates {
+    async fn step(&self, ctx: &mut DiscoveryCtx<'_>, io: &mut Exchange) -> DiscoveryStep {
+        match self {
+            DiscoveryStates::Connect(s) => s.step(ctx, io).await,
+            DiscoveryStates::Login(s) => s.step(ctx, io).await,
+            DiscoveryStates::SendTargets(s) => s.step(ctx, io).await,
+            DiscoveryStates::Collect(s) => s.step(ctx, io).await,
+            DiscoveryStates::Logout(s) => s.step(ctx, io).await,
+        }
+    }
+}
 
 impl<'ctx> StateMachineCtx<DiscoveryCtx<'ctx>, Vec<DiscoveredTarget>>
     for DiscoveryCtx<'ctx>
@@ -409,31 +332,11 @@ impl<'ctx> StateMachineCtx<DiscoveryCtx<'ctx>, Vec<DiscoveredTarget>>
         _cancel: &CancellationToken,
     ) -> Result<Vec<DiscoveredTarget>> {
         debug!("Discovery loop start");
-        loop {
-            let state = self
-                .state
-                .take()
-                .context("state must be set in DiscoveryCtx")?;
-            let tr = match state {
-                DiscoveryStates::Connect(s) => s.step(self).await,
-                DiscoveryStates::Login(s) => s.step(self).await,
-                DiscoveryStates::SendTargets(s) => s.step(self).await,
-                DiscoveryStates::Collect(s) => s.step(self).await,
-                DiscoveryStates::Logout(s) => s.step(self).await,
-            };
-
-            match tr {
-                Transition::Next(next, r) => {
-                    r?;
-                    self.state = Some(next);
-                },
-                Transition::Stay(Ok(_)) => {},
-                Transition::Stay(Err(e)) => return Err(e),
-                Transition::Done(r) => {
-                    r?;
-                    return Ok(std::mem::take(&mut self.results));
-                },
-            }
-        }
+        let initial = self
+            .state
+            .take()
+            .context("state must be set DiscoveryCtx")?;
+        run(self, initial).await?;
+        Ok(std::mem::take(&mut self.results))
     }
 }

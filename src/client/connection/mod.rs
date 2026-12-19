@@ -1,7 +1,10 @@
+//! TCP connection lifecycle and session binding.
+
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
 mod read;
+mod state;
 mod write;
 
 use std::{
@@ -18,11 +21,13 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use self::state::ConnectionState;
 use crate::{
     cfg::config::Config,
     client::{
-        common::is_timeout_error, connection_state::ConnectionState,
-        pending_requests::PendingRequests, session::Session, transport::Transport,
+        exchange::PendingRequests,
+        session::Session,
+        transport::{Transport, is_timeout_error},
     },
     models::{
         identifiers::{Cid, Lun},
@@ -52,7 +57,7 @@ pub struct ClientConnection {
     /// Configuration parameters for this connection
     pub(crate) cfg: Config,
     /// Routes responses from the read loop to the request that owns the ITT.
-    pending: PendingRequests,
+    pending: Arc<PendingRequests>,
 
     /// Reference to the session this connection belongs to
     session_ref: OnceCell<SessionRef>,
@@ -60,8 +65,7 @@ pub struct ClientConnection {
     /// Global "kill now" token: if cancelled, both read and write paths abort
     /// immediately.
     cancel: CancellationToken,
-    /// "Soft stop" gate for writes: when cancelled, new writes are rejected,
-    /// but the read loop keeps draining in-flight responses.
+    /// Stop admitting commands while allowing active exchanges to finish.
     pub(crate) stop_writes: CancellationToken,
     state: ConnectionState,
 }
@@ -76,7 +80,7 @@ impl ClientConnection {
         let conn = Arc::new(Self {
             transport,
             cfg,
-            pending,
+            pending: Arc::new(pending),
             session_ref: OnceCell::new(),
             cancel,
             stop_writes: CancellationToken::new(),
@@ -93,7 +97,6 @@ impl ClientConnection {
                 } else {
                     reader.poison(format!("read loop exited: {e}"));
                 }
-                warn!("read loop exited: {e}");
             }
         });
 
@@ -124,15 +127,13 @@ impl ClientConnection {
         Ok(())
     }
 
-    /// Forbid new writes (no FIN). The reader continues to receive and deliver
-    /// all in-flight responses into per-ITT channels.
+    /// Stop new commands without interrupting Data-Out or Logout.
     fn quiesce_writes(&self) {
         self.stop_writes.cancel();
     }
 
-    /// Wait until all in-flight requests have received their FINAL PDUs
-    /// and have been delivered to per-ITT channels. Does not tear down TCP.
-    /// Can be interrupted by the global `cancel` token.
+    /// Wait until all command owners release their registrations. Does not tear
+    /// down TCP. Can be interrupted by the global `cancel` token.
     async fn wait_inflight_drained(&self, max_wait: Duration) -> Result<()> {
         let deadline = Instant::now() + max_wait;
 
@@ -154,7 +155,7 @@ impl ClientConnection {
         }
     }
 
-    /// Convenience: forbid new writes and wait for the input side to drain.
+    /// Stop admitting new commands and wait for active exchanges to finish.
     /// No FIN is sent; use `half_close_writes()` if you also want a write-side
     /// FIN.
     pub async fn graceful_quiesce(&self, max_wait: Duration) -> Result<()> {

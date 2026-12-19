@@ -11,7 +11,7 @@
 mod sync {
     pub(crate) use loom::sync::atomic::{AtomicBool, Ordering};
 }
-#[path = "../src/client/connection_state.rs"]
+#[path = "../src/client/connection/state.rs"]
 mod connection_state;
 
 #[path = "loom/test_connection_state.rs"]

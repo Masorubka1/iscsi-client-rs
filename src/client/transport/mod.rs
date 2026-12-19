@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
+pub mod codec;
+mod timeout;
+
 use std::time::Duration;
 
 use anyhow::Result;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
+use timeout::io_with_timeout;
+pub(super) use timeout::is_timeout_error;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{
@@ -20,12 +25,40 @@ use tracing::debug;
 
 use crate::{
     cfg::{config::Config, enums::Digest},
-    client::common::{RawPdu, io_with_timeout},
     models::{
         common::{BasicHeaderSegment, HEADER_LEN},
+        identifiers::Itt,
         parse::Pdu,
     },
 };
+
+/// Represents a raw, unparsed iSCSI PDU (Protocol Data Unit).
+///
+/// This structure contains the raw bytes of an iSCSI PDU split into header and
+/// payload sections. The PDU format follows the iSCSI RFC specification with a
+/// fixed-size Basic Header Segment (BHS) and a variable-length payload that may
+/// contain Additional Header Segments, data, and digests.
+#[derive(Debug, Clone)]
+pub(crate) struct RawPdu {
+    /// Basic Header Segment - exactly 48 bytes according to iSCSI specification
+    ///
+    /// Contains the fundamental PDU information including opcode, flags,
+    /// lengths, sequence numbers, and other protocol-specific fields.
+    pub(crate) header: [u8; HEADER_LEN],
+    /// Variable-length payload section
+    ///
+    /// May contain Additional Header Segments (AHS), padding, Header Digest
+    /// (HD), data payload, padding, and Data Digest (DD) depending on PDU
+    /// type and configuration.
+    pub(crate) payload: Bytes,
+}
+
+/// Routing information decoded while framing the PDU.
+pub(super) struct IncomingPdu {
+    pub itt: Itt,
+    pub unsolicited_nop: bool,
+    pub pdu: RawPdu,
+}
 
 /// Owns the socket and its framing rules. Session state and response routing
 /// belong to the connection using this transport.
@@ -61,7 +94,7 @@ impl Transport {
     }
 
     /// Reads exactly one PDU, retaining any following PDU in the TCP stream.
-    pub(super) async fn read_pdu(&self, scratch: &mut BytesMut) -> Result<RawPdu> {
+    pub(super) async fn read_pdu(&self, scratch: &mut BytesMut) -> Result<IncomingPdu> {
         #[cfg(feature = "profiling-puffin")]
         profiling::scope!("read_pdu");
         scratch.clear();
@@ -72,6 +105,9 @@ impl Transport {
 
         let header = Pdu::from_bhs_bytes(&mut scratch[..HEADER_LEN])?;
         debug!("RECV BHS: {header:?}");
+        let itt = header.get_initiator_task_tag();
+        let unsolicited_nop =
+            itt == Itt::RESERVED.into() && matches!(header, Pdu::NopInResponse(_));
         let data_length = header.total_length_bytes();
         let data_digest_length = if data_length > HEADER_LEN {
             header.get_data_diggest(self.data_digest)
@@ -90,9 +126,13 @@ impl Transport {
         let mut header = [0; HEADER_LEN];
         header.copy_from_slice(&scratch[..HEADER_LEN]);
         let bytes = scratch.split_to(total_length).freeze();
-        Ok(RawPdu {
-            header,
-            payload: bytes.slice(HEADER_LEN..),
+        Ok(IncomingPdu {
+            itt,
+            unsolicited_nop,
+            pdu: RawPdu {
+                header,
+                payload: bytes.slice(HEADER_LEN..),
+            },
         })
     }
 

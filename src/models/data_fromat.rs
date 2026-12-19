@@ -165,7 +165,10 @@ where T: BasicHeaderSegment + SendingData + FromBytes + ZeroCopyType
                 .header_view_mut()
                 .context("building without header_buf")?;
             let opcode = h.get_opcode()?.opcode;
-            h.set_final_bit();
+            // WRITE and Data-Out choose F based on the remaining sequence.
+            if !matches!(opcode, Opcode::ScsiCommandReq | Opcode::ScsiDataOut) {
+                h.set_final_bit();
+            }
             let ahs_len = h.get_ahs_length_bytes();
             let data_len = h.get_data_length_bytes();
             let hd_len = h.get_header_diggest(enable_hd); // 0 or 4

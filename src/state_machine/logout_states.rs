@@ -5,19 +5,18 @@
 
 use std::{
     marker::PhantomData,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    client::{client::ClientConnection, pool_sessions::ExecuteEnv},
+    client::{Exchange, client::ClientConnection, pool_sessions::ExecuteEnv},
     models::{
         common::HEADER_LEN,
         data_fromat::{PduRequest, PduResponse},
@@ -28,7 +27,7 @@ use crate::{
             response::LogoutResponse,
         },
     },
-    state_machine::common::{StateMachine, StateMachineCtx, Transition},
+    state_machine::common::{StateMachine, StateMachineCtx, Transition, run},
 };
 
 #[derive(Debug)]
@@ -82,36 +81,6 @@ impl<'a> LogoutCtx<'a> {
             _lt: PhantomData,
         }
     }
-
-    async fn send_logout(&mut self) -> Result<()> {
-        let cmd_sn = self.cmd_sn.fetch_add(1, Ordering::SeqCst);
-        let exp_stat_sn = self.exp_stat_sn.load(Ordering::SeqCst);
-        let header = LogoutRequestBuilder::new(self.reason.clone(), self.itt, self.cid)
-            .cmd_sn(cmd_sn)
-            .exp_stat_sn(exp_stat_sn);
-
-        header.header.to_bhs_bytes(self.buf.as_mut_slice())?;
-
-        let builder = PduRequest::<LogoutRequest>::new_request(self.buf, &self.conn.cfg);
-        self.conn.send_request(self.itt, builder).await?;
-
-        Ok(())
-    }
-
-    async fn receive_logout_resp(&mut self) -> Result<()> {
-        let rsp = self.conn.read_response::<LogoutResponse>(self.itt).await?;
-        let hv = rsp.header_view()?;
-
-        self.exp_stat_sn
-            .store(hv.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
-
-        if hv.response.decode()? != LogoutResponseCode::Success {
-            bail!("LogoutResp: target returned {:?}", hv.response);
-        }
-
-        self.last_response = Some(rsp);
-        Ok(())
-    }
 }
 
 /// Represents the initial state of a Logout operation.
@@ -129,39 +98,47 @@ pub enum LogoutStates {
     Wait(Wait),
 }
 
-type LogoutStepOut = Transition<LogoutStates, Result<()>>;
+type LogoutStepOut = Result<Transition<LogoutStates>>;
 
-impl<'ctx> StateMachine<LogoutCtx<'ctx>, LogoutStepOut> for Idle {
-    type StepResult<'a>
-        = Pin<Box<dyn std::future::Future<Output = LogoutStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        LogoutCtx<'ctx>: 'a;
+impl StateMachine<LogoutCtx<'_>, LogoutStepOut> for Idle {
+    async fn step(&self, ctx: &mut LogoutCtx<'_>, io: &mut Exchange) -> LogoutStepOut {
+        let cmd_sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        let exp_stat_sn = ctx.exp_stat_sn.load(Ordering::SeqCst);
+        let header = LogoutRequestBuilder::new(ctx.reason.clone(), ctx.itt, ctx.cid)
+            .cmd_sn(cmd_sn)
+            .exp_stat_sn(exp_stat_sn);
 
-    fn step<'a>(&'a self, ctx: &'a mut LogoutCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            match ctx.send_logout().await {
-                Ok(st) => Transition::Next(LogoutStates::Wait(Wait), Ok(st)),
-                Err(e) => Transition::Done(Err(e)),
-            }
-        })
+        header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
+
+        let builder = PduRequest::<LogoutRequest>::new_request(ctx.buf, &ctx.conn.cfg);
+        io.logout(&ctx.conn, ctx.itt, builder).await?;
+        Ok(Transition::Next(LogoutStates::Wait(Wait)))
     }
 }
 
-impl<'ctx> StateMachine<LogoutCtx<'ctx>, LogoutStepOut> for Wait {
-    type StepResult<'a>
-        = Pin<Box<dyn std::future::Future<Output = LogoutStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        LogoutCtx<'ctx>: 'a;
+impl StateMachine<LogoutCtx<'_>, LogoutStepOut> for Wait {
+    async fn step(&self, ctx: &mut LogoutCtx<'_>, io: &mut Exchange) -> LogoutStepOut {
+        let rsp = io.recv::<LogoutResponse>().await?;
+        let hv = rsp.header_view()?;
 
-    fn step<'a>(&'a self, ctx: &'a mut LogoutCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            match ctx.receive_logout_resp().await {
-                Ok(()) => Transition::Done(Ok(())),
-                Err(e) => Transition::Done(Err(e)),
-            }
-        })
+        ctx.exp_stat_sn
+            .store(hv.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
+
+        if hv.response.decode()? != LogoutResponseCode::Success {
+            bail!("LogoutResp: target returned {:?}", hv.response);
+        }
+
+        ctx.last_response = Some(rsp);
+        Ok(Transition::Done)
+    }
+}
+
+impl StateMachine<LogoutCtx<'_>, LogoutStepOut> for LogoutStates {
+    async fn step(&self, ctx: &mut LogoutCtx<'_>, io: &mut Exchange) -> LogoutStepOut {
+        match self {
+            LogoutStates::Idle(s) => s.step(ctx, io).await,
+            LogoutStates::Wait(s) => s.step(ctx, io).await,
+        }
     }
 }
 
@@ -173,27 +150,8 @@ impl<'ctx> StateMachineCtx<LogoutCtx<'ctx>, PduResponse<LogoutResponse>>
         _cancel: &CancellationToken,
     ) -> Result<PduResponse<LogoutResponse>> {
         debug!("Loop logout");
-        loop {
-            let state = self.state.take().context("state must be set LogoutCtx")?;
-            let trans = match state {
-                LogoutStates::Idle(s) => s.step(self).await,
-                LogoutStates::Wait(s) => s.step(self).await,
-            };
-
-            match trans {
-                Transition::Next(next_state, _r) => {
-                    self.state = Some(next_state);
-                },
-                Transition::Stay(Ok(_)) => {},
-                Transition::Stay(Err(e)) => return Err(e),
-                Transition::Done(r) => {
-                    r?;
-                    return self
-                        .last_response
-                        .take()
-                        .ok_or_else(|| anyhow!("no last response in ctx"));
-                },
-            }
-        }
+        let initial = self.state.take().context("state must be set LogoutCtx")?;
+        run(self, initial).await?;
+        self.last_response.take().context("no last response in ctx")
     }
 }

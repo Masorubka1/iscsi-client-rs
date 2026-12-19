@@ -12,16 +12,20 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
-    cfg::config::{Config, login_keys_operational},
-    client::client::ClientConnection,
+    cfg::config::{AuthConfig, Config, login_keys_operational},
+    client::{Exchange, client::ClientConnection},
     models::{
-        common::HEADER_LEN,
-        data_fromat::PduResponse,
+        common::{BasicHeaderSegment, Builder, HEADER_LEN},
+        data_fromat::{PduRequest, PduResponse},
         identifiers::{Cid, Isid, Tsih},
-        login::{common::Stage, response::LoginResponse},
+        login::{
+            common::Stage,
+            request::{LoginRequest, LoginRequestBuilder},
+            response::LoginResponse,
+        },
     },
     state_machine::{
-        common::{StateMachine, StateMachineCtx, Transition},
+        common::{StateMachine, StateMachineCtx, Transition, run},
         login::{
             login_chap::{ChapA, ChapAnswer, ChapOpToFull, ChapSecurity},
             login_plain::{PlainOpToFull, PlainStart},
@@ -66,6 +70,22 @@ impl<'a> LoginCtx<'a> {
         }
     }
 
+    /// Run the login sequence selected by the connection configuration.
+    pub(crate) async fn login(
+        conn: &Arc<ClientConnection>,
+        isid: Isid,
+        cid: Cid,
+        tsih: Tsih,
+        cancel: &CancellationToken,
+    ) -> Result<PduResponse<LoginResponse>> {
+        let mut ctx = Self::new(conn.clone(), isid, cid, tsih);
+        match &conn.cfg.login.auth {
+            AuthConfig::Chap(_) => ctx.set_chap_login(),
+            AuthConfig::None => ctx.set_plain_login(),
+        }
+        ctx.execute(cancel).await
+    }
+
     /// Sets the login state to use plain authentication.
     pub fn set_plain_login(&mut self) {
         self.state = Some(LoginStates::PlainStart(PlainStart));
@@ -78,26 +98,59 @@ impl<'a> LoginCtx<'a> {
 
     /// Validates and returns the header of the last login response.
     pub fn validate_last_response_header(&self) -> Result<&LoginResponse> {
-        match &self.last_response {
-            Some(l) => match l.header_view() {
-                Ok(last) => Ok(last),
-                Err(e) => Err(e),
-            },
-            None => Err(anyhow!("no last response in ctx")),
-        }
+        self.validate_last_response_pdu()?.header_view()
     }
 
-    /// Validates and returns the last login response PDU.
+    /// The previous response supplies the sequence numbers for the next step.
     pub fn validate_last_response_pdu(&self) -> Result<&PduResponse<LoginResponse>> {
-        match &self.last_response {
-            Some(l) => Ok(l),
-            None => Err(anyhow!("no last response in ctx")),
-        }
+        self.last_response
+            .as_ref()
+            .context("no last response in ctx")
     }
 }
 
+pub(super) fn follow_up_header(ctx: &LoginCtx<'_>) -> Result<LoginRequestBuilder> {
+    let last = ctx.validate_last_response_header()?;
+    Ok(LoginRequestBuilder::new(ctx.isid, last.tsih.get().into())
+        .initiator_task_tag(last.get_initiator_task_tag())
+        .connection_id(ctx.cid)
+        .cmd_sn(last.exp_cmd_sn.get())
+        .exp_stat_sn(last.stat_sn.get().wrapping_add(1)))
+}
+
+pub(super) async fn login_request(
+    ctx: &mut LoginCtx<'_>,
+    io: &mut Exchange,
+    builder: LoginRequestBuilder,
+    keys: &[u8],
+) -> Result<PduResponse<LoginResponse>> {
+    let header = builder.header;
+    header.to_bhs_bytes(&mut ctx.buf)?;
+    let mut pdu = PduRequest::<LoginRequest>::new_request(ctx.buf, &ctx.conn.cfg);
+    pdu.append_data(keys)?;
+    io.login(&ctx.conn, header.get_initiator_task_tag(), pdu)
+        .await
+}
+
+pub(super) async fn enter_full_feature(
+    ctx: &mut LoginCtx<'_>,
+    io: &mut Exchange,
+) -> LoginStepOut {
+    let last = ctx.validate_last_response_header()?;
+    let header = follow_up_header(ctx)?
+        .transit()
+        .csg(Stage::Operational)
+        .nsg(Stage::FullFeature)
+        .versions(last.version_max, last.version_active);
+    let keys = login_keys_operational(&ctx.conn.cfg);
+    let rsp = login_request(ctx, io, header, &keys).await?;
+    verify_operational_negotiation(&ctx.conn.cfg, &rsp)?;
+    ctx.last_response = Some(rsp);
+    Ok(Transition::Done)
+}
+
 /// A type alias for the output of a login state machine step.
-pub type LoginStepOut = Transition<LoginStates, Result<()>>;
+pub type LoginStepOut = Result<Transition<LoginStates>>;
 
 /// Defines the possible states for a Login operation state machine.
 #[derive(Debug)]
@@ -117,6 +170,19 @@ pub enum LoginStates {
     ChapOpToFull(ChapOpToFull),
 }
 
+impl StateMachine<LoginCtx<'_>, LoginStepOut> for LoginStates {
+    async fn step(&self, ctx: &mut LoginCtx<'_>, io: &mut Exchange) -> LoginStepOut {
+        match self {
+            LoginStates::PlainStart(s) => s.step(ctx, io).await,
+            LoginStates::PlainOpToFull(s) => s.step(ctx, io).await,
+            LoginStates::ChapSecurity(s) => s.step(ctx, io).await,
+            LoginStates::ChapA(s) => s.step(ctx, io).await,
+            LoginStates::ChapAnswer(s) => s.step(ctx, io).await,
+            LoginStates::ChapOpToFull(s) => s.step(ctx, io).await,
+        }
+    }
+}
+
 impl<'ctx> StateMachineCtx<LoginCtx<'ctx>, PduResponse<LoginResponse>>
     for LoginCtx<'ctx>
 {
@@ -125,32 +191,9 @@ impl<'ctx> StateMachineCtx<LoginCtx<'ctx>, PduResponse<LoginResponse>>
         _cancel: &CancellationToken,
     ) -> Result<PduResponse<LoginResponse>> {
         debug!("Loop login");
-        loop {
-            let state = self.state.take().context("state must be set LoginCtx")?;
-            let tr = match state {
-                LoginStates::PlainStart(s) => s.step(self).await,
-                LoginStates::PlainOpToFull(s) => s.step(self).await,
-                LoginStates::ChapSecurity(s) => s.step(self).await,
-                LoginStates::ChapA(s) => s.step(self).await,
-                LoginStates::ChapAnswer(s) => s.step(self).await,
-                LoginStates::ChapOpToFull(s) => s.step(self).await,
-            };
-
-            match tr {
-                Transition::Next(next_state, _r) => {
-                    self.state = Some(next_state);
-                },
-                Transition::Stay(Ok(_)) => {},
-                Transition::Stay(Err(e)) => return Err(e),
-                Transition::Done(r) => {
-                    r?;
-                    return self
-                        .last_response
-                        .take()
-                        .ok_or_else(|| anyhow!("no last response in ctx"));
-                },
-            }
-        }
+        let initial = self.state.take().context("state must be set LoginCtx")?;
+        run(self, initial).await?;
+        self.last_response.take().context("no last response in ctx")
     }
 }
 

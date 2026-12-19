@@ -95,6 +95,7 @@ impl ScsiCommandRequestBuilder {
                     tmp.set_opcode_known(Opcode::ScsiCommandReq);
                     tmp
                 },
+                flags: RawScsiCmdReqFlags::new_raw(RawScsiCmdReqFlags::FINAL),
                 ..Default::default()
             },
             enable_data_digest: false,

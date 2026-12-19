@@ -105,10 +105,11 @@ async fn xdwrite_read_with_bidi_ahs() -> Result<()> {
     pdu.append_data(&write_data)?;
 
     let itt: Itt = 0x42.into();
-    conn.send_request(itt, pdu).await?;
+    let mut pending = conn.send_request(itt, pdu).await?;
 
     // --- Read the SCSI response ---
-    let rsp: Result<PduResponse<ScsiCommandResponse>> = conn.read_response(itt).await;
+    let rsp: Result<PduResponse<ScsiCommandResponse>> =
+        conn.read_response(&mut pending).await;
 
     match rsp {
         Ok(rsp) => {

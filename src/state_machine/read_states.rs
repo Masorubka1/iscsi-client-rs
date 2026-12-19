@@ -4,9 +4,7 @@
 //! This module defines the state machine for the iSCSI SCSI Read command.
 
 use std::{
-    future::Future,
     marker::PhantomData,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -19,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    client::{client::ClientConnection, pool_sessions::ExecuteEnv},
+    client::{Exchange, client::ClientConnection, pool_sessions::ExecuteEnv},
     models::{
         command::{
             common::{ScsiStatus, TaskAttribute},
@@ -33,7 +31,7 @@ use crate::{
         opcode::{BhsOpcode, Opcode},
         parse::Pdu,
     },
-    state_machine::common::{StateMachine, StateMachineCtx, Transition},
+    state_machine::common::{StateMachine, StateMachineCtx, Transition, run},
 };
 
 /// Represents the types of PDUs that can be received during a SCSI Read
@@ -119,57 +117,6 @@ impl<'a> ReadCtx<'a> {
         }
     }
 
-    /// Receives any PDU related to the read operation.
-    pub async fn recv_any(&self, itt: Itt) -> anyhow::Result<ReadPdu> {
-        let (p_any, data): (PduResponse<Pdu>, Bytes) =
-            self.conn.read_response_raw(itt).await?;
-        let op = BhsOpcode::try_from(p_any.header_buf[0])?.opcode;
-
-        let pdu_local = match op {
-            Opcode::ScsiDataIn => Ok(ReadPdu::DataIn({
-                let mut pdu = p_any.rebind_pdu::<ScsiDataIn>()?;
-                pdu.parse_with_buff(&data)?;
-                pdu
-            })),
-            Opcode::ScsiCommandResp => Ok(ReadPdu::CmdResp({
-                let mut pdu = p_any.rebind_pdu::<ScsiCommandResponse>()?;
-                pdu.parse_with_buff(&data)?;
-                pdu
-            })),
-            other => anyhow::bail!("unexpected PDU opcode for read path: {other:?}"),
-        };
-        debug!("READ {pdu_local:?}");
-        pdu_local
-    }
-
-    async fn send_read_request(&mut self) -> Result<u32> {
-        let sn = self.cmd_sn.fetch_add(1, Ordering::SeqCst);
-        let esn = self.exp_stat_sn.load(Ordering::SeqCst);
-
-        let header = ScsiCommandRequestBuilder::new()
-            .lun(self.lun.get())
-            .initiator_task_tag(self.itt)
-            .cmd_sn(sn)
-            .exp_stat_sn(esn)
-            .expected_data_transfer_length(self.read_len)
-            .scsi_descriptor_block(&self.cdb)
-            .read()
-            .task_attribute(TaskAttribute::Simple);
-
-        header.header.to_bhs_bytes(self.buf.as_mut_slice())?;
-        let builder =
-            PduRequest::<ScsiCommandRequest>::new_request(self.buf, &self.conn.cfg);
-        self.conn.send_request(self.itt, builder).await?;
-
-        self.rt.cur_cmd_sn = Some(sn);
-        Ok(esn)
-    }
-
-    /// Receives a Data-In PDU.
-    pub async fn recv_datain(&self, itt: Itt) -> Result<PduResponse<ScsiDataIn>> {
-        self.conn.read_response(itt).await
-    }
-
     /// Appends Data-In payload and returns whether it carries the final command
     /// status. F alone ends a data sequence, so further Data-In PDUs may
     /// follow.
@@ -200,35 +147,73 @@ impl<'a> ReadCtx<'a> {
 
         Ok(h.get_real_final_bit() && h.get_status_bit())
     }
+}
 
+/// Represents the initial state of a read operation.
+#[derive(Debug)]
+pub struct Start;
+
+/// Represents the state of waiting for data from the target.
+#[derive(Debug)]
+pub struct ReadWait;
+
+impl ReadWait {
+    /// Receives any PDU related to the read operation.
+    async fn recv_any(io: &mut Exchange) -> anyhow::Result<ReadPdu> {
+        let (p_any, data): (PduResponse<Pdu>, Bytes) = io.recv_raw().await?;
+        let op = BhsOpcode::try_from(p_any.header_buf[0])?.opcode;
+
+        let pdu_local = match op {
+            Opcode::ScsiDataIn => Ok(ReadPdu::DataIn({
+                let mut pdu = p_any.rebind_pdu::<ScsiDataIn>()?;
+                pdu.parse_with_buff(&data)?;
+                pdu
+            })),
+            Opcode::ScsiCommandResp => Ok(ReadPdu::CmdResp({
+                let mut pdu = p_any.rebind_pdu::<ScsiCommandResponse>()?;
+                pdu.parse_with_buff(&data)?;
+                pdu
+            })),
+            other => anyhow::bail!("unexpected PDU opcode for read path: {other:?}"),
+        };
+        debug!("READ {pdu_local:?}");
+        pdu_local
+    }
+}
+
+/// Represents the final state of a read operation.
+#[derive(Debug)]
+pub struct Finish;
+
+impl Finish {
     /// Finalizes the status of the read operation after all data has been
     /// received.
-    pub async fn finalize_status_after_datain(
-        &mut self,
-        itt: Itt,
+    async fn finalize_status_after_datain(
+        ctx: &mut ReadCtx<'_>,
+        io: &mut Exchange,
     ) -> Result<(ScsiStatus, u32, Option<Vec<u8>>)> {
-        if let Some(ScsiStatus::Good) = self.rt.status_in_datain {
+        if let Some(ScsiStatus::Good) = ctx.rt.status_in_datain {
             return Ok((
                 ScsiStatus::Good,
-                self.rt.residual_in_datain.unwrap_or_default(),
+                ctx.rt.residual_in_datain.unwrap_or_default(),
                 None,
             ));
         }
 
-        let rsp: PduResponse<ScsiCommandResponse> = match self.last_response.take() {
-            Some(r) => r,
-            None => self.conn.read_response(itt).await?,
-        };
-        self.last_response = Some(rsp);
-
-        let lr = self.last_response.as_ref().expect("saved above");
+        if ctx.last_response.is_none() {
+            ctx.last_response = Some(io.recv().await?);
+        }
+        let lr = ctx
+            .last_response
+            .as_ref()
+            .context("missing READ response")?;
         let h = lr.header_view()?;
 
         let status = h
             .status
             .decode()
             .map_err(|e| anyhow!("SCSI status decode: {e}"))?;
-        self.exp_stat_sn
+        ctx.exp_stat_sn
             .store(h.stat_sn.get().wrapping_add(1), Ordering::SeqCst);
 
         let data = lr.data()?;
@@ -242,18 +227,6 @@ impl<'a> ReadCtx<'a> {
     }
 }
 
-/// Represents the initial state of a read operation.
-#[derive(Debug)]
-pub struct Start;
-
-/// Represents the state of waiting for data from the target.
-#[derive(Debug)]
-pub struct ReadWait;
-
-/// Represents the final state of a read operation.
-#[derive(Debug)]
-pub struct Finish;
-
 /// Defines the possible states for a SCSI Read operation state machine.
 #[derive(Debug)]
 pub enum ReadStates {
@@ -265,113 +238,84 @@ pub enum ReadStates {
     Finish(Finish),
 }
 
-type ReadStepOut = Transition<ReadStates, Result<()>>;
+type ReadStepOut = Result<Transition<ReadStates>>;
 
-impl<'ctx> StateMachine<ReadCtx<'ctx>, ReadStepOut> for Start {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = ReadStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        ReadCtx<'ctx>: 'a;
+impl StateMachine<ReadCtx<'_>, ReadStepOut> for Start {
+    async fn step(&self, ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> ReadStepOut {
+        let sn = ctx.cmd_sn.fetch_add(1, Ordering::SeqCst);
+        let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
 
-    fn step<'a>(&'a self, ctx: &'a mut ReadCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            if let Err(e) = ctx.send_read_request().await {
-                return Transition::Done(Err(e));
-            }
-            Transition::Next(ReadStates::Wait(ReadWait), Ok(()))
-        })
+        let header = ScsiCommandRequestBuilder::new()
+            .lun(ctx.lun.get())
+            .initiator_task_tag(ctx.itt)
+            .cmd_sn(sn)
+            .exp_stat_sn(esn)
+            .expected_data_transfer_length(ctx.read_len)
+            .scsi_descriptor_block(&ctx.cdb)
+            .read()
+            .task_attribute(TaskAttribute::Simple);
+
+        header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
+        let builder =
+            PduRequest::<ScsiCommandRequest>::new_request(ctx.buf, &ctx.conn.cfg);
+        io.start(&ctx.conn, ctx.itt, builder).await?;
+
+        ctx.rt.cur_cmd_sn = Some(sn);
+        Ok(Transition::Next(ReadStates::Wait(ReadWait)))
     }
 }
 
-impl<'ctx> StateMachine<ReadCtx<'ctx>, ReadStepOut> for ReadWait {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = ReadStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        ReadCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut ReadCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            loop {
-                match ctx.recv_any(ctx.itt).await {
-                    Ok(ReadPdu::DataIn(pdu)) => {
-                        let is_final = match ctx.apply_datain_append(&pdu) {
-                            Ok(f) => f,
-                            Err(e) => return Transition::Done(Err(e)),
-                        };
-                        if is_final {
-                            break;
-                        }
-                    },
-                    Ok(ReadPdu::CmdResp(rsp)) => {
-                        ctx.last_response = Some(rsp);
-                        break;
-                    },
-                    Err(e) => {
-                        return Transition::Done(Err(anyhow!(
-                            "unexpected PDU while read: {e}"
-                        )));
-                    },
+impl StateMachine<ReadCtx<'_>, ReadStepOut> for ReadWait {
+    async fn step(&self, ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> ReadStepOut {
+        match Self::recv_any(io)
+            .await
+            .context("unexpected PDU while read")?
+        {
+            ReadPdu::DataIn(pdu) => {
+                if !ctx.apply_datain_append(&pdu)? {
+                    return Ok(Transition::Stay);
                 }
-            }
-            Transition::Next(ReadStates::Finish(Finish), Ok(()))
-        })
+            },
+            ReadPdu::CmdResp(rsp) => ctx.last_response = Some(rsp),
+        }
+        Ok(Transition::Next(ReadStates::Finish(Finish)))
     }
 }
 
-impl<'ctx> StateMachine<ReadCtx<'ctx>, ReadStepOut> for Finish {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = ReadStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        ReadCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut ReadCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let (status, residual, sense_opt) =
-                match ctx.finalize_status_after_datain(ctx.itt).await {
-                    Ok(v) => v,
-                    Err(e) => return Transition::Done(Err(e)),
-                };
-
-            if status != ScsiStatus::Good {
-                if let Some(sb) = sense_opt {
-                    if let Ok(sense) = SenseData::parse(&sb) {
-                        return Transition::Done(Err(anyhow!(
-                            "SCSI CheckCondition: {:?}",
-                            sense
-                        )));
-                    }
-                    return Transition::Done(Err(anyhow!(
-                        "SCSI CheckCondition (sense {} bytes): {:02X?}",
-                        sb.len(),
-                        sb
-                    )));
+impl StateMachine<ReadCtx<'_>, ReadStepOut> for Finish {
+    async fn step(&self, ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> ReadStepOut {
+        let (status, residual, sense_opt) =
+            Self::finalize_status_after_datain(ctx, io).await?;
+        if status != ScsiStatus::Good {
+            if let Some(sb) = sense_opt {
+                if let Ok(sense) = SenseData::parse(&sb) {
+                    anyhow::bail!("SCSI CheckCondition: {:?}", sense);
                 }
-                return Transition::Done(Err(anyhow!(
-                    "SCSI status != GOOD ({:?}) and no sense provided",
-                    status
-                )));
+                anyhow::bail!(
+                    "SCSI CheckCondition (sense {} bytes): {:02X?}",
+                    sb.len(),
+                    sb
+                );
             }
+            anyhow::bail!("SCSI status != GOOD ({:?}) and no sense provided", status);
+        }
 
-            let requested = ctx.read_len as usize;
-            let expected_after_residual = requested.saturating_sub(residual as usize);
-            let got = ctx.rt.acc.len();
+        let requested = ctx.read_len as usize;
+        let expected_after_residual = requested.saturating_sub(residual as usize);
+        let got = ctx.rt.acc.len();
 
-            if got != expected_after_residual {
-                return Transition::Done(Err(anyhow!(
-                    "read length mismatch: requested={}, residual={}, \
-                     expected_after_residual={}, got={}",
-                    requested,
-                    residual,
-                    expected_after_residual,
-                    got
-                )));
-            }
+        if got != expected_after_residual {
+            anyhow::bail!(
+                "read length mismatch: requested={}, residual={}, \
+                 expected_after_residual={}, got={}",
+                requested,
+                residual,
+                expected_after_residual,
+                got
+            );
+        }
 
-            Transition::Done(Ok(()))
-        })
+        Ok(Transition::Done)
     }
 }
 
@@ -384,33 +328,25 @@ pub struct ReadOutcome {
     pub last_response: Option<PduResponse<ScsiCommandResponse>>,
 }
 
+impl StateMachine<ReadCtx<'_>, ReadStepOut> for ReadStates {
+    async fn step(&self, ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> ReadStepOut {
+        match self {
+            ReadStates::Start(s) => s.step(ctx, io).await,
+            ReadStates::Wait(s) => s.step(ctx, io).await,
+            ReadStates::Finish(s) => s.step(ctx, io).await,
+        }
+    }
+}
+
 impl<'ctx> StateMachineCtx<ReadCtx<'ctx>, ReadOutcome> for ReadCtx<'ctx> {
     async fn execute(&mut self, _cancel: &CancellationToken) -> Result<ReadOutcome> {
         debug!("Loop Read");
 
-        loop {
-            let state = self.state.take().context("state must be set ReadCtx")?;
-            let tr = match state {
-                ReadStates::Start(s) => s.step(self).await,
-                ReadStates::Wait(s) => s.step(self).await,
-                ReadStates::Finish(s) => s.step(self).await,
-            };
-
-            match tr {
-                Transition::Next(next, r) => {
-                    r?;
-                    self.state = Some(next);
-                },
-                Transition::Stay(Ok(_)) => {},
-                Transition::Stay(Err(e)) => return Err(e),
-                Transition::Done(r) => {
-                    r?;
-                    return Ok(ReadOutcome {
-                        data: std::mem::take(&mut self.rt.acc),
-                        last_response: self.last_response.take(),
-                    });
-                },
-            }
-        }
+        let initial = self.state.take().context("state must be set ReadCtx")?;
+        run(self, initial).await?;
+        Ok(ReadOutcome {
+            data: std::mem::take(&mut self.rt.acc),
+            last_response: self.last_response.take(),
+        })
     }
 }

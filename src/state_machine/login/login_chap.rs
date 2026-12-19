@@ -5,29 +5,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use std::pin::Pin;
-
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use md5::{Digest, Md5};
 
 use crate::{
-    cfg::config::{
-        AuthConfig, login_keys_chap_response, login_keys_operational, login_keys_security,
-    },
+    cfg::config::{AuthConfig, login_keys_chap_response, login_keys_security},
+    client::Exchange,
     models::{
-        common::{BasicHeaderSegment, Builder},
-        data_fromat::PduRequest,
         identifiers::Itt,
-        login::{
-            common::Stage,
-            request::{LoginRequest, LoginRequestBuilder},
-            response::LoginResponse,
-        },
+        login::{common::Stage, request::LoginRequestBuilder},
     },
     state_machine::{
         common::{StateMachine, Transition},
         login::common::{
-            LoginCtx, LoginStates, LoginStepOut, verify_operational_negotiation,
+            LoginCtx, LoginStates, LoginStepOut, enter_full_feature, follow_up_header,
+            login_request,
         },
     },
 };
@@ -89,49 +81,18 @@ fn parse_chap_challenge(txt_bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
 #[derive(Debug)]
 pub struct ChapSecurity;
 
-impl<'ctx> StateMachine<LoginCtx<'ctx>, LoginStepOut> for ChapSecurity {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = LoginStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        LoginCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut LoginCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            // Step1: Security → Security (without CHAP_A)
-            let header = LoginRequestBuilder::new(ctx.isid, ctx.tsih)
-                .csg(Stage::Security)
-                .nsg(Stage::Security)
-                .initiator_task_tag(Itt::default())
-                .connection_id(ctx.cid)
-                .cmd_sn(0)
-                .exp_stat_sn(0);
-
-            if let Err(e) = header.header.to_bhs_bytes(ctx.buf.as_mut_slice()) {
-                return Transition::Done(Err(e));
-            }
-
-            let mut pdu = PduRequest::<LoginRequest>::new_request(ctx.buf, &ctx.conn.cfg);
-            if let Err(e) = pdu.append_data(login_keys_security(&ctx.conn.cfg).as_slice())
-            {
-                return Transition::Done(Err(e));
-            }
-
-            match ctx.conn.send_request(Itt::default(), pdu).await {
-                Err(e) => Transition::Done(Err(e)),
-                Ok(()) => match ctx
-                    .conn
-                    .read_response::<LoginResponse>(Itt::default())
-                    .await
-                {
-                    Ok(rsp) => {
-                        ctx.last_response = Some(rsp);
-                        Transition::Next(LoginStates::ChapA(ChapA), Ok(()))
-                    },
-                    Err(e) => Transition::Done(Err(e)),
-                },
-            }
-        })
+impl StateMachine<LoginCtx<'_>, LoginStepOut> for ChapSecurity {
+    async fn step(&self, ctx: &mut LoginCtx<'_>, io: &mut Exchange) -> LoginStepOut {
+        let header = LoginRequestBuilder::new(ctx.isid, ctx.tsih)
+            .csg(Stage::Security)
+            .nsg(Stage::Security)
+            .initiator_task_tag(Itt::default())
+            .connection_id(ctx.cid)
+            .cmd_sn(0)
+            .exp_stat_sn(0);
+        let keys = login_keys_security(&ctx.conn.cfg);
+        ctx.last_response = Some(login_request(ctx, io, header, &keys).await?);
+        Ok(Transition::Next(LoginStates::ChapA(ChapA)))
     }
 }
 
@@ -140,52 +101,13 @@ impl<'ctx> StateMachine<LoginCtx<'ctx>, LoginStepOut> for ChapSecurity {
 #[derive(Debug)]
 pub struct ChapA;
 
-impl<'ctx> StateMachine<LoginCtx<'ctx>, LoginStepOut> for ChapA {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = LoginStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        LoginCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut LoginCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let (header, itt) = {
-                let last = match ctx.validate_last_response_header() {
-                    Ok(last) => last,
-                    Err(e) => return Transition::Done(Err(e)),
-                };
-
-                let header = LoginRequestBuilder::new(ctx.isid, last.tsih.get().into())
-                    .csg(Stage::Security)
-                    .nsg(Stage::Security)
-                    .initiator_task_tag(last.get_initiator_task_tag())
-                    .connection_id(ctx.cid)
-                    .cmd_sn(last.exp_cmd_sn.get())
-                    .exp_stat_sn(last.stat_sn.get().wrapping_add(1));
-
-                (header, last.get_initiator_task_tag())
-            };
-
-            if let Err(e) = header.header.to_bhs_bytes(ctx.buf.as_mut_slice()) {
-                return Transition::Done(Err(e));
-            }
-
-            let mut pdu = PduRequest::<LoginRequest>::new_request(ctx.buf, &ctx.conn.cfg);
-            if let Err(e) = pdu.append_data(b"CHAP_A=5\x00".as_slice()) {
-                return Transition::Done(Err(e));
-            }
-
-            match ctx.conn.send_request(itt, pdu).await {
-                Err(e) => Transition::Done(Err(e)),
-                Ok(()) => match ctx.conn.read_response::<LoginResponse>(itt).await {
-                    Ok(rsp) => {
-                        ctx.last_response = Some(rsp);
-                        Transition::Next(LoginStates::ChapAnswer(ChapAnswer), Ok(()))
-                    },
-                    Err(e) => Transition::Done(Err(e)),
-                },
-            }
-        })
+impl StateMachine<LoginCtx<'_>, LoginStepOut> for ChapA {
+    async fn step(&self, ctx: &mut LoginCtx<'_>, io: &mut Exchange) -> LoginStepOut {
+        let header = follow_up_header(ctx)?
+            .csg(Stage::Security)
+            .nsg(Stage::Security);
+        ctx.last_response = Some(login_request(ctx, io, header, b"CHAP_A=5\0").await?);
+        Ok(Transition::Next(LoginStates::ChapAnswer(ChapAnswer)))
     }
 }
 
@@ -194,83 +116,21 @@ impl<'ctx> StateMachine<LoginCtx<'ctx>, LoginStepOut> for ChapA {
 #[derive(Debug)]
 pub struct ChapAnswer;
 
-impl<'ctx> StateMachine<LoginCtx<'ctx>, LoginStepOut> for ChapAnswer {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = LoginStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        LoginCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut LoginCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let (header, itt, user, chap_r) = {
-                let last = match ctx.validate_last_response_pdu() {
-                    Ok(last) => last,
-                    Err(e) => return Transition::Done(Err(e)),
-                };
-
-                let last_header = match ctx.validate_last_response_header() {
-                    Ok(last) => last,
-                    Err(e) => return Transition::Done(Err(e)),
-                };
-
-                let data = match last.data() {
-                    Ok(data) => data,
-                    Err(e) => return Transition::Done(Err(e)),
-                };
-
-                let (id, chal) = match parse_chap_challenge(data) {
-                    Ok(v) => v,
-                    Err(e) => return Transition::Done(Err(e)),
-                };
-
-                let (user, secret) = match &ctx.conn.cfg.login.auth {
-                    AuthConfig::Chap(c) => (c.username.as_str(), c.secret.as_bytes()),
-                    AuthConfig::None => {
-                        return Transition::Done(Err(anyhow!(
-                            "Target requires CHAP but config has no credentials"
-                        )));
-                    },
-                };
-
-                let chap_r = calc_chap_r_hex(id, secret, &chal);
-
-                let header =
-                    LoginRequestBuilder::new(ctx.isid, last_header.tsih.get().into())
-                        .transit()
-                        .csg(Stage::Security)
-                        .nsg(Stage::Operational)
-                        .initiator_task_tag(last_header.get_initiator_task_tag())
-                        .connection_id(ctx.cid)
-                        .cmd_sn(last_header.exp_cmd_sn.get())
-                        .exp_stat_sn(last_header.stat_sn.get().wrapping_add(1));
-
-                (header, last_header.get_initiator_task_tag(), user, chap_r)
-            };
-
-            if let Err(e) = header.header.to_bhs_bytes(ctx.buf.as_mut_slice()) {
-                return Transition::Done(Err(e));
-            }
-
-            let mut pdu = PduRequest::<LoginRequest>::new_request(ctx.buf, &ctx.conn.cfg);
-            if let Err(e) =
-                pdu.append_data(login_keys_chap_response(user, &chap_r).as_slice())
-            {
-                return Transition::Done(Err(e));
-            }
-
-            if let Err(e) = ctx.conn.send_request(itt, pdu).await {
-                return Transition::Done(Err(e));
-            }
-
-            match ctx.conn.read_response::<LoginResponse>(itt).await {
-                Ok(rsp) => {
-                    ctx.last_response = Some(rsp);
-                    Transition::Next(LoginStates::ChapOpToFull(ChapOpToFull), Ok(()))
-                },
-                Err(e) => Transition::Done(Err(e)),
-            }
-        })
+impl StateMachine<LoginCtx<'_>, LoginStepOut> for ChapAnswer {
+    async fn step(&self, ctx: &mut LoginCtx<'_>, io: &mut Exchange) -> LoginStepOut {
+        let data = ctx.validate_last_response_pdu()?.data()?;
+        let (id, challenge) = parse_chap_challenge(data)?;
+        let AuthConfig::Chap(auth) = &ctx.conn.cfg.login.auth else {
+            anyhow::bail!("Target requires CHAP but config has no credentials");
+        };
+        let answer = calc_chap_r_hex(id, auth.secret.as_bytes(), &challenge);
+        let keys = login_keys_chap_response(&auth.username, &answer);
+        let header = follow_up_header(ctx)?
+            .transit()
+            .csg(Stage::Security)
+            .nsg(Stage::Operational);
+        ctx.last_response = Some(login_request(ctx, io, header, &keys).await?);
+        Ok(Transition::Next(LoginStates::ChapOpToFull(ChapOpToFull)))
     }
 }
 
@@ -279,57 +139,8 @@ impl<'ctx> StateMachine<LoginCtx<'ctx>, LoginStepOut> for ChapAnswer {
 #[derive(Debug)]
 pub struct ChapOpToFull;
 
-impl<'ctx> StateMachine<LoginCtx<'ctx>, LoginStepOut> for ChapOpToFull {
-    type StepResult<'a>
-        = Pin<Box<dyn Future<Output = LoginStepOut> + Send + 'a>>
-    where
-        Self: 'a,
-        LoginCtx<'ctx>: 'a;
-
-    fn step<'a>(&'a self, ctx: &'a mut LoginCtx<'ctx>) -> Self::StepResult<'a> {
-        Box::pin(async move {
-            let last = match ctx.validate_last_response_header() {
-                Ok(last) => last,
-                Err(e) => return Transition::Done(Err(e)),
-            };
-
-            let itt = last.get_initiator_task_tag();
-            let header = LoginRequestBuilder::new(ctx.isid, last.tsih.get().into())
-                .transit()
-                .csg(Stage::Operational)
-                .nsg(Stage::FullFeature)
-                .versions(last.version_max, last.version_active)
-                .initiator_task_tag(itt)
-                .connection_id(ctx.cid)
-                .cmd_sn(last.exp_cmd_sn.get())
-                .exp_stat_sn(last.stat_sn.get().wrapping_add(1));
-
-            if let Err(e) = header.header.to_bhs_bytes(ctx.buf.as_mut_slice()) {
-                return Transition::Done(Err(e));
-            }
-
-            let mut pdu = PduRequest::<LoginRequest>::new_request(ctx.buf, &ctx.conn.cfg);
-            if let Err(e) =
-                pdu.append_data(login_keys_operational(&ctx.conn.cfg).as_slice())
-            {
-                return Transition::Done(Err(e));
-            }
-
-            match ctx.conn.send_request(itt, pdu).await {
-                Err(e) => Transition::Done(Err(e)),
-                Ok(()) => match ctx.conn.read_response::<LoginResponse>(itt).await {
-                    Ok(rsp) => {
-                        if let Err(e) =
-                            verify_operational_negotiation(&ctx.conn.cfg, &rsp)
-                        {
-                            return Transition::Done(Err(e));
-                        }
-                        ctx.last_response = Some(rsp);
-                        Transition::Done(Ok(()))
-                    },
-                    Err(e) => Transition::Done(Err(e)),
-                },
-            }
-        })
+impl StateMachine<LoginCtx<'_>, LoginStepOut> for ChapOpToFull {
+    async fn step(&self, ctx: &mut LoginCtx<'_>, io: &mut Exchange) -> LoginStepOut {
+        enter_full_feature(ctx, io).await
     }
 }

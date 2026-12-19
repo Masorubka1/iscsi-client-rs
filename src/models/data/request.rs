@@ -173,6 +173,7 @@ impl ScsiDataOutBuilder {
                     tmp.set_opcode_known(Opcode::ScsiDataOut);
                     tmp
                 },
+                flags: RawDataOutFlags::new_raw(RawDataOutFlags::FINAL),
                 ..Default::default()
             },
             enable_header_digest: false,

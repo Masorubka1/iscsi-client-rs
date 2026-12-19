@@ -266,3 +266,36 @@ async fn read_multiple_sequences_with_status_in_last_datain() -> Result<()> {
 async fn read_multiple_sequences_with_separate_scsi_response() -> Result<()> {
     read_multiple_sequences(false).await
 }
+
+#[tokio::test]
+async fn cancelled_read_releases_itt_while_context_is_still_alive() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+    cfg.login.transport.target_address = listener.local_addr()?.to_string();
+    let conn = ClientConnection::connect(cfg, CancellationToken::new()).await?;
+    let (mut peer, _) = listener.accept().await?;
+    let mut cdb = [0; 16];
+    build_read10(&mut cdb, 0, 1, 0, 0);
+    let mut ctx = ReadCtx::new(
+        conn,
+        Lun::ZERO,
+        &IttGen::default(),
+        Arc::new(AtomicU32::new(1)),
+        Arc::new(AtomicU32::new(0)),
+        512,
+        cdb,
+    );
+
+    // Cancel only the future after the peer has received the command.
+    let mut header = [0; HEADER_LEN];
+    let cancel = CancellationToken::new();
+    tokio::select! {
+        result = ctx.execute(&cancel) => panic!("unexpected READ result: {result:?}"),
+        result = timeout(Duration::from_secs(2), peer.read_exact(&mut header)) => { result??; }
+    }
+    assert_eq!(header[32], 0x28);
+    ctx.conn.graceful_quiesce(Duration::ZERO).await?;
+    assert!(!ctx.conn.is_poisoned());
+    ctx.conn.kill_now();
+    Ok(())
+}
