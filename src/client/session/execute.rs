@@ -59,6 +59,9 @@ impl Session {
             if !conn.conn.is_poisoned() {
                 let mut ctx = build(self.execute_env(&conn));
                 match ctx.execute(&conn.conn.stop_writes).await {
+                    Err(error) if error.is::<crate::client::TaskAborted>() => {
+                        return Err(error);
+                    },
                     Err(error) if conn.conn.is_poisoned() => {
                         warn!("TSIH={tsih} CID={cid} poisoned during command: {error}");
                     },

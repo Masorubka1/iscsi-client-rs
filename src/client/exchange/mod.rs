@@ -8,6 +8,7 @@ use std::{fmt::Debug, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+pub use pending::TaskAborted;
 pub(in crate::client) use pending::{PendingRequest, PendingRequests};
 
 use super::{
@@ -15,6 +16,7 @@ use super::{
     pdu_connection::{FromBytes, ToBytes},
 };
 use crate::models::{
+    command::request::ScsiCommandRequest,
     common::{BasicHeaderSegment, HEADER_LEN},
     data::request::ScsiDataOut,
     data_fromat::{PduRequest, PduResponse, ZeroCopyType},
@@ -61,6 +63,21 @@ impl Exchange {
         pdu: impl ToBytes<Header = [u8; HEADER_LEN], Body = Bytes> + Debug,
     ) -> Result<()> {
         self.begin(conn, conn.send_request(itt, pdu)).await
+    }
+
+    pub(crate) async fn start_scsi(
+        &mut self,
+        conn: &Arc<ClientConnection>,
+        pdu: PduRequest<ScsiCommandRequest>,
+    ) -> Result<()> {
+        let h = pdu.header_view()?;
+        let itt = h.get_initiator_task_tag();
+        let lun = h.lun.get().into();
+        let cmd_sn = h.cmd_sn.get().into();
+        ensure!(!h.opcode.i(), "expected a numbered SCSI command");
+        self.start(conn, itt, pdu).await?;
+        self.request()?.pending.mark_sent(lun, cmd_sn);
+        Ok(())
     }
 
     pub(crate) async fn logout(

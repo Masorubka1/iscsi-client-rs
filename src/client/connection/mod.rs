@@ -57,7 +57,7 @@ pub struct ClientConnection {
     /// Configuration parameters for this connection
     pub(crate) cfg: Config,
     /// Routes responses from the read loop to the request that owns the ITT.
-    pending: Arc<PendingRequests>,
+    pub(super) pending: Arc<PendingRequests>,
 
     /// Reference to the session this connection belongs to
     session_ref: OnceCell<SessionRef>,

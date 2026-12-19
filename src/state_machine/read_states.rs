@@ -258,7 +258,7 @@ impl StateMachine<ReadCtx<'_>, ReadStepOut> for Start {
         header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
         let builder =
             PduRequest::<ScsiCommandRequest>::new_request(ctx.buf, &ctx.conn.cfg);
-        io.start(&ctx.conn, ctx.itt, builder).await?;
+        io.start_scsi(&ctx.conn, builder).await?;
 
         ctx.rt.cur_cmd_sn = Some(sn);
         Ok(Transition::Next(ReadStates::Wait(ReadWait)))

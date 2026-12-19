@@ -208,3 +208,80 @@ async fn graceful_shutdown_sends_logout_after_quiescing_requests() -> Result<()>
     conn.kill_now();
     Ok(())
 }
+
+#[tokio::test]
+async fn abort_task_closes_only_the_referenced_command_on_success() -> Result<()> {
+    use iscsi_client_rs::{
+        models::{
+            identifiers::{Itt, Lun},
+            task_management::response::TaskManagementResponseCode,
+        },
+        state_machine::tur_states::TurCtx,
+    };
+    let mut cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    cfg.login.transport.target_address = listener.local_addr()?.to_string();
+    let negotiation = login_keys_operational(&cfg);
+    let tsih = Tsih::new(1);
+    let pool = Pool::new(&cfg);
+    let cid = Cid::ZERO;
+    let conn =
+        ClientConnection::connect(cfg.clone(), pool.cancel_token().child_token()).await?;
+    let login = pool.login_and_insert(
+        Arc::from(cfg.login.identity.target_name.as_str()),
+        Isid::new([0, 1, 2, 3, 4, 5]),
+        cid,
+        conn.clone(),
+    );
+    let (_, mut peer) =
+        tokio::try_join!(login, accept_login(&listener, &negotiation, tsih))?;
+    let session = pool.session(tsih)?;
+    let lun = Lun::new(1 << 48);
+    assert!(session.abort_task(cid, 42.into()).await.is_err());
+
+    let command = session.execute_with_ctx(cid, |env| TurCtx::from_execute_env(env, lun));
+    let abort = async {
+        let mut original = [0; HEADER_LEN];
+        peer.read_exact(&mut original).await?;
+        let itt = Itt::new(u32::from_be_bytes(original[16..20].try_into()?))?;
+        assert!(session.abort_task(1.into(), itt).await.is_err());
+        for (sn, code, expected) in [
+            (11u32, 255, TaskManagementResponseCode::FunctionRejected),
+            (12, 0, TaskManagementResponseCode::FunctionComplete),
+        ] {
+            let target = async {
+                let mut req = [0; HEADER_LEN];
+                peer.read_exact(&mut req).await?;
+                assert_eq!(&req[..2], &[0x42, 0x81]);
+                assert_eq!(&req[8..16], &lun.get().to_be_bytes());
+                assert_ne!(&req[16..20], &original[16..20]);
+                assert_eq!(&req[20..24], &original[16..20]);
+                assert_eq!(&req[24..28], &2u32.to_be_bytes());
+                assert_eq!(&req[28..32], &sn.to_be_bytes());
+                assert_eq!(&req[32..36], &original[24..28]);
+                let mut rsp = [0; HEADER_LEN];
+                rsp[..3].copy_from_slice(&[0x22, 0x80, code]);
+                rsp[16..20].copy_from_slice(&req[16..20]);
+                rsp[24..28].copy_from_slice(&sn.to_be_bytes());
+                peer.write_all(&rsp).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (response, ()) = tokio::try_join!(session.abort_task(cid, itt), target)?;
+            assert_eq!(response, expected);
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, aborted) = timeout(Duration::from_secs(3), async {
+        tokio::join!(command, abort)
+    })
+    .await?;
+    aborted?;
+    assert!(
+        result
+            .expect_err("task still completed")
+            .is::<iscsi_client_rs::client::TaskAborted>()
+    );
+    assert!(!conn.is_poisoned());
+    conn.graceful_quiesce(Duration::ZERO).await?;
+    Ok(())
+}

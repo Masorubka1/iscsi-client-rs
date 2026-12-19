@@ -3,19 +3,56 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use dashmap::{DashMap, mapref::entry::Entry};
 use tokio::sync::mpsc;
 
-use crate::{client::transport::RawPdu, models::identifiers::Itt};
+use crate::{
+    client::transport::RawPdu,
+    models::identifiers::{CmdSn, Itt, Lun},
+};
+
+/// The target acknowledged ABORT TASK for this outstanding command.
+#[derive(Debug, thiserror::Error)]
+#[error("SCSI task {itt} aborted")]
+pub struct TaskAborted {
+    pub itt: Itt,
+}
+
+#[derive(Debug)]
+struct Route {
+    aborted: Arc<AtomicBool>,
+    sender: mpsc::Sender<RawPdu>,
+    task: Option<(Lun, CmdSn)>,
+}
+
+impl Route {
+    fn matches(&self, sender: &mpsc::WeakSender<RawPdu>) -> bool {
+        sender
+            .upgrade()
+            .is_some_and(|tx| self.sender.same_channel(&tx))
+    }
+}
+
+/// Identity of a sent, non-immediate SCSI command on this connection.
+pub(in crate::client) struct TaskRef {
+    pub lun: Lun,
+    pub cmd_sn: CmdSn,
+    itt: Itt,
+    sender: mpsc::WeakSender<RawPdu>,
+}
 
 /// The only receiver for one exchange. Neither weak reference keeps a
 /// connection or a response channel alive after shutdown.
 #[derive(Debug)]
 #[must_use = "dropping the request unregisters its ITT"]
 pub(crate) struct PendingRequest {
+    aborted: Arc<AtomicBool>,
     itt: Itt,
     receiver: mpsc::Receiver<RawPdu>,
     sender: mpsc::WeakSender<RawPdu>,
@@ -23,30 +60,41 @@ pub(crate) struct PendingRequest {
 }
 
 impl PendingRequest {
+    /// Only expose the task for abort after the command has reached the socket.
+    pub(in crate::client) fn mark_sent(&self, lun: Lun, cmd_sn: CmdSn) {
+        if let Some(registry) = self.registry.upgrade()
+            && let Some(mut route) = registry.senders.get_mut(&self.itt)
+            && route.matches(&self.sender)
+        {
+            route.task = Some((lun, cmd_sn));
+        }
+    }
+
     pub(in crate::client) async fn recv(&mut self) -> Result<RawPdu> {
-        self.receiver
-            .recv()
-            .await
-            .context("connection closed before response")
+        match self.receiver.recv().await {
+            Some(pdu) => Ok(pdu),
+            None if self.aborted.load(Ordering::Relaxed) => {
+                Err(TaskAborted { itt: self.itt }.into())
+            },
+            None => bail!("connection closed before response"),
+        }
     }
 }
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        if let (Some(registry), Some(sender)) =
-            (self.registry.upgrade(), self.sender.upgrade())
-        {
+        if let Some(registry) = self.registry.upgrade() {
             // An old handle must never unregister a replacement after abort_all.
             registry
                 .senders
-                .remove_if(&self.itt, |_, tx| tx.same_channel(&sender));
+                .remove_if(&self.itt, |_, route| route.matches(&self.sender));
         }
     }
 }
 
 #[derive(Debug)]
 pub(in crate::client) struct PendingRequests {
-    senders: DashMap<Itt, mpsc::Sender<RawPdu>>,
+    senders: DashMap<Itt, Route>,
     response_queue_capacity: usize,
 }
 
@@ -73,8 +121,14 @@ impl PendingRequests {
         };
         let (tx, receiver) = mpsc::channel(self.response_queue_capacity);
         let sender = tx.downgrade();
-        entry.insert(tx);
+        let aborted = Arc::new(AtomicBool::new(false));
+        entry.insert(Route {
+            aborted: aborted.clone(),
+            sender: tx,
+            task: None,
+        });
         Ok(PendingRequest {
+            aborted,
             itt,
             receiver,
             sender,
@@ -82,12 +136,38 @@ impl PendingRequests {
         })
     }
 
+    pub(in crate::client) fn task(&self, itt: Itt) -> Result<TaskRef> {
+        let route = self
+            .senders
+            .get(&itt)
+            .context("task is not pending on this connection")?;
+        let (lun, cmd_sn) = route.task.context("ITT is not a sent SCSI command")?;
+        Ok(TaskRef {
+            lun,
+            cmd_sn,
+            itt,
+            sender: route.sender.downgrade(),
+        })
+    }
+
+    /// Close only the original route. Already queued responses can still be
+    /// read.
+    pub(in crate::client) fn complete_abort(&self, task: TaskRef) {
+        if let Some((_, route)) = self
+            .senders
+            .remove_if(&task.itt, |_, route| route.matches(&task.sender))
+        {
+            // Publish the reason before dropping the sender and waking the receiver.
+            route.aborted.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub(in crate::client) async fn deliver(&self, itt: Itt, pdu: RawPdu) -> Result<()> {
         // Release the shard lock before waiting for queue space.
         let sender = self
             .senders
             .get(&itt)
-            .map(|entry| entry.clone())
+            .map(|entry| entry.sender.clone())
             .with_context(|| format!("no pending request for itt={itt}"))?;
         sender
             .send(pdu)

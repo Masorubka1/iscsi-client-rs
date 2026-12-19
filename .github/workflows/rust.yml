@@ -191,9 +191,15 @@ jobs:
       - name: Start TGT
         run: docker compose --profile tgt up -d --build --wait --wait-timeout 60 ${{ matrix.service }}
 
+      - name: Enable UNMAP on the disposable TGT disk
+        run: |
+          docker compose exec -T ${{ matrix.service }} tgtadm --lld iscsi \
+            --mode logicalunit --op update --tid 1 --lun 1 --params thin_provisioning=1
+
       - name: Run integration tests
         env:
           TEST_CONFIG: ${{ matrix.config }}
+          TEST_TGT_PROVISIONING: "1"
         run: |
           chmod +x ci-artifacts/integration-tests
           ./ci-artifacts/integration-tests --nocapture --test-threads=1

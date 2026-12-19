@@ -147,7 +147,12 @@ impl BasicHeaderSegment for TaskManagementResponse {
     }
 
     fn get_data_length_bytes(&self) -> usize {
-        u32::from_be_bytes([0, self.data_segment_length[0], self.data_segment_length[1], self.data_segment_length[2]]) as usize
+        u32::from_be_bytes([
+            0,
+            self.data_segment_length[0],
+            self.data_segment_length[1],
+            self.data_segment_length[2],
+        ]) as usize
     }
 
     fn set_data_length_bytes(&mut self, _: u32) {

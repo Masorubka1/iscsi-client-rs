@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use enum_dispatch::enum_dispatch;
 
 use crate::models::{
@@ -19,6 +19,7 @@ use crate::models::{
     opcode::{BhsOpcode, Opcode},
     ready_2_transfer::response::ReadyToTransfer,
     reject::response::RejectPdu,
+    task_management::{request::TaskManagementRequest, response::TaskManagementResponse},
     text::{request::TextRequest, response::TextResponse},
 };
 
@@ -29,6 +30,8 @@ use crate::models::{
 pub enum Pdu<'a> {
     NopOutRequest(&'a mut NopOutRequest),
     ScsiCommandRequest(&'a mut ScsiCommandRequest),
+    TaskManagementRequest(&'a mut TaskManagementRequest),
+    TaskManagementResponse(&'a mut TaskManagementResponse),
     TextRequest(&'a mut TextRequest),
     LoginRequest(&'a mut LoginRequest),
     ScsiDataOut(&'a mut ScsiDataOut),
@@ -46,8 +49,10 @@ pub enum Pdu<'a> {
 impl<'a> Pdu<'a> {
     /// Parses a PDU from its Basic Header Segment (BHS) bytes.
     pub fn from_bhs_bytes(bytes: &'a mut [u8]) -> Result<Self> {
-        let bhs = BhsOpcode::try_from(bytes[0])
-            .map_err(|e| anyhow::anyhow!("invalid opcode: {}", e))?;
+        let bhs = BhsOpcode::try_from(
+            *bytes.first().ok_or_else(|| anyhow::anyhow!("empty BHS"))?,
+        )
+        .map_err(|e| anyhow::anyhow!("invalid opcode: {}", e))?;
         match bhs.opcode {
             Opcode::NopOut => {
                 let req = NopOutRequest::from_bhs_bytes(bytes)?;
@@ -105,7 +110,12 @@ impl<'a> Pdu<'a> {
                 let req = LogoutResponse::from_bhs_bytes(bytes)?;
                 Ok(Pdu::LogoutResponse(req))
             },
-            other => bail!("unsupported opcode: {:?}", other),
+            Opcode::ScsiTaskMgmtReq => Ok(Pdu::TaskManagementRequest(
+                TaskManagementRequest::from_bhs_bytes(bytes)?,
+            )),
+            Opcode::ScsiTaskMgmtResp => Ok(Pdu::TaskManagementResponse(
+                TaskManagementResponse::from_bhs_bytes(bytes)?,
+            )),
         }
     }
 }

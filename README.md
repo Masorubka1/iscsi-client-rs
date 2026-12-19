@@ -116,6 +116,21 @@ pool.execute_with_ctx(tsih, cid, move |env| {
 .await?;
 ```
 
+## Cancelling a SCSI task
+
+Keep the original READ, WRITE or TUR future running. Once its command has
+been sent, use the context's ITT on the same connection:
+
+```rust
+let result = pool.session(tsih)?.abort_task(cid, itt).await?;
+```
+
+Check the returned `TaskManagementResponseCode`. A refusal leaves the original
+task pending. After `FunctionComplete`, an outstanding waiter returns
+`client::TaskAborted` unless a final response was already queued. Dropping
+the original future only releases its local registration. It does not send
+ABORT TASK.
+
 ## Concurrency
 
 Parallel I/O is just parallel `execute_with_ctx` calls. The pool wires sequence numbers and per-request routing.
@@ -186,13 +201,15 @@ Done:
 * SendTargets discovery
 * REPORT LUNS, INQUIRY VPD, MODE SENSE
 * MC/S and basic connection recovery
+* Explicit ABORT TASK for pending READ, WRITE and TEST UNIT READY commands
+* UNMAP with multiple ranges and WRITE SAME(10/16) with a single pattern block
 
 Next:
 
 * ERL1/ERL2 and SNACKs
 * Mutual CHAP
 * TLS/TCP when target supports it
-* UNMAP / WRITE SAME / TMFs
+* LOGICAL UNIT RESET and coordinated task cleanup across connections
 * Fuzzing and benchmarks
 
 ## Contributing

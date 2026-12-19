@@ -169,3 +169,20 @@ async fn exchange_rejects_a_second_command_without_losing_the_first() -> Result<
     conn.kill_now();
     Ok(())
 }
+
+#[tokio::test]
+async fn stale_abort_cannot_unregister_a_new_command() -> Result<()> {
+    let registry = Arc::new(PendingRequests::new(1));
+    let itt = Itt::default();
+    let first = registry.register(itt)?;
+    assert!(registry.task(itt).is_err());
+    first.mark_sent(0.into(), 17.into());
+    let task = registry.task(itt)?;
+    drop(first);
+    let mut second = registry.register(itt)?;
+    second.mark_sent(0.into(), 18.into());
+    registry.complete_abort(task);
+    registry.deliver(itt, response(1)).await?;
+    assert_eq!(second.recv().await?.payload[0], 1);
+    Ok(())
+}
