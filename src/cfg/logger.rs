@@ -10,10 +10,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use fastrace::collector::{Config, ConsoleReporter};
 use serde::{Deserialize, Serialize};
 use simd_json::{json, value::owned::Object as JsonObject};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{self, fs::File, io::AsyncWriteExt};
 use tracing::{Event, Subscriber, span};
 use tracing_appender::{
@@ -244,7 +244,9 @@ where
         }
 
         let log_entry = LogEntry {
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .map_err(|_| std::fmt::Error)?,
             level: event.metadata().level().to_string(),
             target: if self.config.is_show_target {
                 Some(event.metadata().target().to_string())
