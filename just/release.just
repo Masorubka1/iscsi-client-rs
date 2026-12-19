@@ -1,3 +1,7 @@
+# Verify both archives locally. Cargo needs index access for workspace dependencies.
+package-check:
+	cargo package --workspace --locked --allow-dirty
+
 # Release notes are generated from Conventional Commit messages via git-cliff.
 
 release-notes-preview:
