@@ -1,6 +1,7 @@
 name: Rust
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, "release/**"]
     tags:
@@ -9,6 +10,7 @@ on:
     branches: [main]
 
 env:
+  ISCSI_BENCH_FULL: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
   CARGO_HTTP_MULTIPLEXING: false
   CARGO_HTTP_TIMEOUT: 120
   CARGO_NET_RETRY: 10
@@ -121,16 +123,26 @@ jobs:
   benchmark:
     name: TGT I/O benchmark
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 190 || 110 }}
+    env:
+      ISCSI_BENCH_BYTES: ${{ matrix.bytes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        bytes: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[4096,65536,262144]' || '["all"]') }}
     steps:
       - uses: actions/checkout@v7
       - *cache-cargo
       - *fetch-cargo
+      - name: Install kernel initiator and fio
+        if: github.event_name == 'workflow_dispatch'
+        run: sudo apt-get update && sudo apt-get install -y open-iscsi fio
       - name: Measure verified I/O on a disposable disk
         run: bash ci/bench.sh
       - uses: actions/upload-artifact@v7
+        if: success() || (failure() && hashFiles('target/iscsi-bench.csv') != '')
         with:
-          name: iscsi-bench-tgt-plain-${{ github.sha }}
+          name: iscsi-bench-tgt-plain-${{ matrix.bytes }}-${{ github.sha }}
           path: target/iscsi-bench.csv
           if-no-files-found: error
           retention-days: 30
@@ -260,19 +272,25 @@ jobs:
   test-lio:
     name: Integration tests (LIO/${{ matrix.mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 210 || 120 }}
+    env:
+      ISCSI_BENCH_BYTES: ${{ matrix.bytes }}
     needs: [build-integration]
     strategy:
       fail-fast: false
       matrix:
+        mode: [plain, crc, erl1]
+        bytes: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[4096,65536,262144]' || '["all"]') }}
         include:
           - mode: plain
             config: tests/configs/lio/plain.yaml
             host_port: 3261
           - mode: chap
+            bytes: all
             config: tests/configs/lio/chap.yaml
             host_port: 3262
           - mode: mutual
+            bytes: all
             config: tests/configs/lio/mutual.yaml
             host_port: 3264
           - mode: crc
@@ -311,6 +329,12 @@ jobs:
             https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img \
             --output "${RUNNER_TEMP}/ubuntu-24.04-server-cloudimg-amd64.img"
 
+      - name: Prepare isolated benchmark network
+        if: github.event_name == 'workflow_dispatch' && matrix.mode != 'chap' && matrix.mode != 'mutual'
+        run: |
+          sudo apt-get install -y dnsmasq-base acl open-iscsi fio socat
+          bash ci/bench-tap.sh lio
+
       - name: Start LIO VM
         timeout-minutes: 10
         env:
@@ -338,12 +362,19 @@ jobs:
           ISCSI_BENCH_DISPOSABLE_PORT: ${{ matrix.host_port }}
         run: |
           chmod +x ci-artifacts/iscsi-bench
+          if [[ ${ISCSI_BENCH_TAP:-} == 1 ]]; then
+            ip route get 192.0.2.2 | grep -qw iscsi-bench0
+            nc -z -w 5 192.0.2.2 3260
+          fi
           ./ci-artifacts/iscsi-bench
+          if [[ $ISCSI_BENCH_FULL == 1 && $ISCSI_BENCH_PROFILE == *-plain ]]; then
+            bash ci/bench-fio.sh
+          fi
 
       - uses: actions/upload-artifact@v7
-        if: matrix.mode == 'plain' || matrix.mode == 'crc' || matrix.mode == 'erl1'
+        if: (matrix.mode == 'plain' || matrix.mode == 'crc' || matrix.mode == 'erl1') && (success() || (failure() && hashFiles('target/iscsi-bench.csv') != ''))
         with:
-          name: iscsi-bench-lio-${{ matrix.mode }}-${{ github.sha }}
+          name: iscsi-bench-lio-${{ matrix.mode }}-${{ matrix.bytes }}-${{ github.sha }}
           path: target/iscsi-bench.csv
           if-no-files-found: error
           retention-days: 30
@@ -351,12 +382,21 @@ jobs:
       - name: Stop LIO VM
         if: always()
         run: bash ci/lio/stop-qemu.sh
+      - name: Remove isolated benchmark network
+        if: always() && env.ISCSI_BENCH_TAP == '1'
+        run: bash ci/bench-tap.sh stop
 
   test-truenas:
     name: Integration tests (TrueNAS/plain)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 240 || 150 }}
+    env:
+      ISCSI_BENCH_BYTES: ${{ matrix.bytes }}
     needs: [build-integration]
+    strategy:
+      fail-fast: false
+      matrix:
+        bytes: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[4096,65536,262144]' || '["all"]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -387,6 +427,12 @@ jobs:
             https://download.truenas.com/TrueNAS-SCALE-Goldeye/25.10.4/TrueNAS-SCALE-25.10.4.iso \
             --output "${RUNNER_TEMP}/TrueNAS-SCALE-25.10.4.iso"
 
+      - name: Prepare isolated benchmark network
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sudo apt-get install -y dnsmasq-base acl open-iscsi fio socat
+          bash ci/bench-tap.sh truenas
+
       - name: Start TrueNAS VM
         timeout-minutes: 35
         env:
@@ -395,6 +441,12 @@ jobs:
           bash ci/truenas/start-qemu.sh \
             "${RUNNER_TEMP}/TrueNAS-SCALE-25.10.4.iso" \
             "3264"
+
+      - name: Forward loopback for existing integration tests only
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sudo systemd-run --unit=iscsi-test-proxy --collect /usr/bin/socat TCP-LISTEN:3264,bind=127.0.0.1,reuseaddr,fork TCP:192.0.2.2:3260
+          nc -z -w 5 127.0.0.1 3264
 
       - name: Run integration tests
         env:
@@ -409,11 +461,19 @@ jobs:
           ISCSI_BENCH_DISPOSABLE_PORT: '3264'
         run: |
           chmod +x ci-artifacts/iscsi-bench
+          if [[ ${ISCSI_BENCH_TAP:-} == 1 ]]; then
+            ip route get 192.0.2.2 | grep -qw iscsi-bench0
+            nc -z -w 5 192.0.2.2 3260
+          fi
           ./ci-artifacts/iscsi-bench
+          if [[ $ISCSI_BENCH_FULL == 1 && $ISCSI_BENCH_PROFILE == *-plain ]]; then
+            bash ci/bench-fio.sh
+          fi
 
       - uses: actions/upload-artifact@v7
+        if: success() || (failure() && hashFiles('target/iscsi-bench.csv') != '')
         with:
-          name: iscsi-bench-truenas-plain-${{ github.sha }}
+          name: iscsi-bench-truenas-plain-${{ matrix.bytes }}-${{ github.sha }}
           path: target/iscsi-bench.csv
           if-no-files-found: error
           retention-days: 30
@@ -421,6 +481,9 @@ jobs:
       - name: Stop TrueNAS VM
         if: always()
         run: bash ci/truenas/stop-qemu.sh
+      - name: Remove isolated benchmark network
+        if: always() && env.ISCSI_BENCH_TAP == '1'
+        run: bash ci/bench-tap.sh stop
 
   bench-summary:
     name: Benchmark comparison
@@ -439,13 +502,14 @@ jobs:
           pattern: iscsi-bench-*
           path: current
 
-      - name: Find previous successful main push
+      - name: Find previous successful main run
         id: base
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_EVENT: ${{ github.event_name == 'workflow_dispatch' && 'workflow_dispatch' || 'push' }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust.yml/runs?branch=main&event=push&status=success&per_page=30" \
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust.yml/runs?branch=main&event=$BASE_EVENT&status=success&per_page=30" \
             | jq -r --argjson n "$GITHUB_RUN_NUMBER" '
                 .workflow_runs | map(select(.run_number < $n)) | max_by(.run_number)
                 | select(. != null) | "id=\(.id)"' >> "$GITHUB_OUTPUT"
@@ -512,7 +576,7 @@ jobs:
     name: Publish to crates.io
     runs-on: ubuntu-latest
     needs: [lint, cargo-deny, tests]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/checkout@v7
 
@@ -541,7 +605,7 @@ jobs:
     permissions:
       contents: write
     needs: [publish]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: softprops/action-gh-release@v3
         with:

@@ -6,13 +6,21 @@
 import csv
 import os
 from pathlib import Path
+from statistics import median
 
 PROFILES = ("tgt-plain", "lio-plain", "lio-crc", "lio-erl1", "truenas-plain")
-METRICS = {"iops": "IOPS", "mib_s": "MiB/s", "p50_us": "p50 (µs)", "p99_us": "p99 (µs)"}
+METRICS = {
+    "iops": "IOPS",
+    "mib_s": "MiB/s",
+    "p50_us": "p50 (µs)",
+    "p99_us": "p99 (µs)",
+    "cpu_pct": "Process CPU (%)",
+    "allocs_per_op": "Allocations per operation",
+}
 
 
 def load(directory):
-    samples = {}
+    groups = {}
     for path in Path(directory).rglob("iscsi-bench.csv"):
         with path.open(newline="") as stream:
             reader = csv.DictReader(stream)
@@ -20,18 +28,40 @@ def load(directory):
                 continue  # Older TGT runs used a different workload.
             for row in reader:
                 key = (row["operation"], int(row["bytes"]), int(row["queue_depth"]), row["profile"])
-                if key in samples:
+                trials = groups.setdefault(key, {})
+                trial = int(row.get("trial", 1))
+                if trial in trials:
                     raise ValueError(f"Duplicate measurement in {path}: {key}")
-                samples[key] = row
+                trials[trial] = row
+    samples = {}
+    for key, trials in groups.items():
+        first = trials[1]
+        full = first.get("mode") == "full"
+        if set(trials) != ({1, 2, 3} if full else {1}):
+            raise ValueError(f"Incomplete trials: {key}")
+        if any(r.get("trial_seconds") != first.get("trial_seconds") or
+               r["block_bytes"] != first["block_bytes"] or r.get("mode") != first.get("mode")
+               for r in trials.values()):
+            raise ValueError(f"Inconsistent trials: {key}")
+        row = first.copy()
+        for metric in METRICS:
+            if first.get(metric):
+                row[metric] = median(float(r[metric]) for r in trials.values())
+        samples[key] = row
     return samples
 
 
 def cell(row, base, metric):
-    if not row:
+    if not row or row.get(metric) in (None, ""):
         return "—"
     value = float(row[metric])
     result = f"{value:,.2f}"
-    if base and all(row[k] == base[k] for k in ("block_bytes", "operations")):
+    fields = ("mode", "block_bytes")
+    if row.get("mode") == "full":
+        fields += ("trial_seconds",)
+    else:
+        fields += ("operations",)
+    if base and base.get(metric) and all(row.get(k) == base.get(k) for k in fields):
         previous = float(base[metric])
         if previous > 0:
             result += f" ({(value / previous - 1) * 100:+.1f}%)"
@@ -43,8 +73,14 @@ def render(current, baseline, link):
     if not current:
         print("No benchmark results available.")
         return
-    if baseline:
-        print(f"Changes vs {link}. Percentages require matching block size and operation count.")
+    mode = next(iter(current.values())).get("mode")
+    if mode == "full":
+        print("Median of 3 × 180 s after 5 s warmup. READ_VERIFIED checks payloads. FIO uses the kernel initiator.")
+    else:
+        print("Short smoke test. Timing is indicative only.")
+    if any(r.get("mode") == mode and (mode != "full" or r.get("trial_seconds") == "180")
+           for r in baseline.values()):
+        print(f"Changes vs {link}. Only matching workloads are compared.")
     else:
         print("No compatible main baseline available. Showing absolute values.")
     print("Higher IOPS and MiB/s are better. Lower latency is better. — means missing data.\n")

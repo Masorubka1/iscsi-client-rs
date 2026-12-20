@@ -12,7 +12,9 @@ for attempt in {1..60}; do
   if docker logs "$container" 2>&1 | grep -q 'ready on port'; then
     address=$(docker port "$container" 3260/tcp)
     [[ "$address" == 127.0.0.1:* ]]
-    ISCSI_BENCH_PROFILE=tgt-plain ISCSI_BENCH_DISPOSABLE_PORT="${address##*:}" cargo bench --locked --bench io
+    export ISCSI_BENCH_PROFILE=tgt-plain ISCSI_BENCH_DISPOSABLE_PORT="${address##*:}"
+    cargo bench --locked --bench io
+    if [[ ${ISCSI_BENCH_FULL:-} == 1 && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then bash ci/bench-fio.sh; fi
     exit 0
   fi
   sleep 1

@@ -254,29 +254,44 @@ TCP, Tokio scheduling and DashMap are covered separately by integration tests.
 
 ### Benchmarking
 
-Run `bash ci/bench.sh` with Docker available. It builds a release binary and
-starts a private TGT container on a random loopback port. The script writes
-to a disposable 128 MiB disk and removes the container on exit.
+Run `bash ci/bench.sh` for a short smoke test with Docker. It creates a
+private 128 MiB TGT disk on a random loopback port and removes it on exit.
+Use `ISCSI_BENCH_FULL=1 bash ci/bench.sh` for the timed client suite
+(about 4 hours 5 minutes). Both overwrite the first 64 MiB. Never point the
+benchmark at an existing disk.
 
-The suite warms up each case and measures sequential WRITE and READ at
-4, 64 and 256 KiB with 1, 8 and 32 requests in flight on one connection.
-Each worker submits its next request after completion. The suite prepares a reproducible
-pseudorandom buffer before timing. Throughput includes copying the write
-payload and verifying reads. Per-request latency ends before verification.
+**Actions → Rust → Run workflow** runs the full suite on disposable Linux
+runners. PRs and pushes retain short checks. A manual run cannot publish a
+release. Each request size runs in a separate job. Allow about 2 hours 16 minutes
+plus setup per plain job, including fio. The client and fio use the same
+runner and disk within each job.
+LIO and TrueNAS benchmarks use a private TAP interface with vhost-net.
+LIO retains a separate NIC for package installation. The TrueNAS loopback
+proxy serves integration tests only. The benchmark goes directly to the VM.
 
-CI also measures LIO (plain, CRC, ERL1) and TrueNAS (plain) after integration
-tests on disposable VMs. The benchmark overwrites up to the first 64 MiB.
-Never point it at a disk with data you need. CI keeps a separate
-`iscsi-bench-<profile>-<sha>` artifact for each profile for 30 days.
-Each CSV records the profile, logical block size, IOPS, MiB/s and p50/p99
-in microseconds. Compare runs on similar hosts.
+Each workload uses one connection, 4, 64 or 256 KiB requests and queue
+depth 1, 8 or 32. Each worker issues its next request after completion.
+Full runs warm up for 5 seconds and measure three 180-second trials, including
+the time to drain outstanding requests. The summary shows the median of
+each metric across trials. The 64 MiB working set can fit in cache.
+Results measure the whole I/O path and do not establish durable disk speed.
 
-Open the workflow run's **Summary → Benchmark comparison** to compare targets.
-Expand the throughput and latency tables below IOPS. Percentages show the
-change from the previous successful push to `main` for the same profile,
-request size, queue depth, operation, logical block size and operation count.
-Lower latency is better. Missing or expired baseline data leaves absolute
-values only. Shared runner variability makes these comparisons advisory.
+* `WRITE` includes copying the precomputed pseudorandom payload.
+* `READ_VERIFIED` checks contents after the latency timer stops. Verification
+  is included in throughput. `READ` checks length only.
+* `FIO_READ` and `FIO_WRITE` use open-iscsi and direct libaio on the same
+  plain target after the client disconnects. They provide a system baseline.
+  Kernel request splitting, caching and payload generation can differ.
+* CPU is process time divided by wall time (100% per core). Allocation
+  counts include reallocations, Tokio and the harness. Counting adds an
+  atomic operation per allocation to the benchmark binary only.
+
+Open **Summary → Benchmark comparison** for IOPS, MiB/s, p50/p99 latency,
+CPU and allocations per operation. CI retains raw CSV trials in
+`iscsi-bench-<profile>-<bytes-or-all>-<sha>` artifacts for 30 days. Comparisons use
+the previous successful main run of the same mode. Smoke comparisons
+also require matching operation counts. Shared runner variability makes
+these deltas advisory.
 
 ### Parser fuzzing
 

@@ -33,4 +33,24 @@ class SummaryTests(unittest.TestCase):
             with redirect_stdout(output):
                 render(load(tmp), baseline, "main")
             self.assertIn("| READ | 4 | 8 | — | — | 123.00 | — | — |", output.getvalue())
-            self.assertNotIn("%", output.getvalue())
+            self.assertNotRegex(output.getvalue(), r"[(][+-][0-9.]+%[)]")
+
+    def test_timed_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "iscsi-bench.csv"
+            path.write_text(
+                "profile,block_bytes,operation,bytes,queue_depth,operations,iops,mode,trial,trial_seconds\n"
+                "lio-plain,512,read,4096,8,900,30,full,1,180\n"
+                "lio-plain,512,read,4096,8,600,20,full,2,180\n"
+                "lio-plain,512,read,4096,8,3000,100,full,3,180\n"
+            )
+            row = load(tmp)["read", 4096, 8, "lio-plain"]
+            base = dict(row, operations="750", iops=25)
+            self.assertEqual(cell(row, base, "iops"), "30.00 (+20.0%)")
+            self.assertEqual(cell(row, dict(base, mode="smoke"), "iops"), "30.00")
+            self.assertEqual(cell(row, dict(base, trial_seconds="30"), "iops"), "30.00")
+            del base["trial_seconds"]
+            self.assertEqual(cell(row, base, "iops"), "30.00")
+            path.write_text(path.read_text().rsplit("lio-plain", 1)[0])
+            with self.assertRaises(ValueError):
+                load(tmp)

@@ -40,7 +40,14 @@ esac
 mkdir -p "${WORK_DIR}"
 qemu-img create -q -f qcow2 -F qcow2 -b "${BASE_IMAGE}" "${VM_IMAGE}" 8G
 sed "s/__LIO_TEST_MODE__/${TEST_MODE}/g" ci/lio/user-data > "${USER_DATA}"
-cloud-localds "${SEED_IMAGE}" "${USER_DATA}" ci/lio/meta-data
+extra_nic=()
+seed_args=()
+if [[ ${ISCSI_BENCH_TAP:-} == 1 ]]; then
+  extra_nic=(-netdev tap,id=bench,ifname=iscsi-bench0,script=no,downscript=no,vhost=on
+             -device virtio-net-pci,netdev=bench,mac=52:54:00:12:34:56)
+  seed_args=(--network-config=ci/lio/bench-network.yaml)
+fi
+cloud-localds "${seed_args[@]}" "${SEED_IMAGE}" "${USER_DATA}" ci/lio/meta-data
 
 qemu-system-x86_64 \
   -accel "${QEMU_ACCEL}" \
@@ -50,8 +57,9 @@ qemu-system-x86_64 \
   -m 2048 \
   -drive "file=${VM_IMAGE},if=virtio,format=qcow2" \
   -drive "file=${SEED_IMAGE},if=virtio,format=raw" \
-  -device virtio-net-pci,netdev=net0 \
+  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:55 \
   -netdev user,id=net0,hostfwd=tcp:127.0.0.1:${HOST_PORT}-:3260 \
+  "${extra_nic[@]}" \
   -display none \
   -serial "file:${QEMU_LOG}" \
   -daemonize \
