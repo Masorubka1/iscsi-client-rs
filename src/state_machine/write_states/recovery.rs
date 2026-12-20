@@ -29,7 +29,7 @@ struct Windows {
 impl Windows {
     async fn accept(
         &mut self,
-        ctx: &mut WriteCtx<'_>,
+        ctx: &mut WriteCtx<'_, impl AsRef<[u8]> + Send + Sync>,
         io: &mut Exchange,
         mut request: PduResponse<ReadyToTransfer>,
     ) -> Result<()> {
@@ -87,7 +87,7 @@ impl Windows {
 }
 
 pub(super) async fn receive(
-    ctx: &mut WriteCtx<'_>,
+    ctx: &mut WriteCtx<'_, impl AsRef<[u8]> + Send + Sync>,
     io: &mut Exchange,
     first_burst: usize,
     cmd_sn: u32,

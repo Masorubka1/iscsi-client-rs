@@ -75,7 +75,7 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
 
         pool.execute_with_ctx(tsih, Cid::ZERO, |env| {
             let cdb = Write10::new(lba, blocks as u16).build();
-            WriteCtx::from_execute_env(env, lun, cdb, payload.clone())
+            WriteCtx::from_slice(env, lun, cdb, &payload)
         })
         .await
         .with_context(|| format!("WRITE boundary blocks={blocks}"))?;
