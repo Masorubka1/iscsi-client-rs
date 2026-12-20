@@ -4,7 +4,7 @@
 // Copyright (C) 2012-2025 Andrei Maltsev
 
 use std::sync::{
-    Arc, Weak,
+    Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -42,6 +42,17 @@ pub(in crate::client) struct TaskRef {
     token: RequestToken,
 }
 
+// Limit retained channel storage per connection, independent of peak queue
+// depth.
+const MAX_IDLE: usize = 32;
+
+#[derive(Debug)]
+struct ResponseQueue {
+    token: RequestToken,
+    sender: mpsc::Sender<RawPdu>,
+    receiver: mpsc::Receiver<RawPdu>,
+}
+
 /// The only receiver for one exchange. The token does not keep a
 /// connection or a response channel alive after shutdown.
 #[derive(Debug)]
@@ -49,7 +60,8 @@ pub(in crate::client) struct TaskRef {
 pub(crate) struct PendingRequest {
     token: RequestToken,
     itt: Itt,
-    receiver: mpsc::Receiver<RawPdu>,
+    receiver: Option<mpsc::Receiver<RawPdu>>,
+    received: bool,
     registry: Weak<PendingRequests>,
 }
 
@@ -65,8 +77,13 @@ impl PendingRequest {
     }
 
     pub(in crate::client) async fn recv(&mut self) -> Result<RawPdu> {
-        match self.receiver.recv().await {
-            Some(pdu) => Ok(pdu),
+        // A cancelled receive may leave a task waker in the channel.
+        self.received = false;
+        match self.receiver.as_mut().expect("live request").recv().await {
+            Some(pdu) => {
+                self.received = true;
+                Ok(pdu)
+            },
             None if self.token.aborted() => Err(TaskAborted { itt: self.itt }.into()),
             None => bail!("connection closed before response"),
         }
@@ -75,11 +92,33 @@ impl PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        if let Some(registry) = self.registry.upgrade() {
-            // An old handle must never unregister a replacement after abort_all.
-            registry
-                .senders
-                .remove_if(&self.itt, |_, route| route.token.matches(&self.token));
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        // Remove first so no new delivery or abort can acquire this route.
+        let Some((_, route)) = registry
+            .senders
+            .remove_if(&self.itt, |_, route| route.token.matches(&self.token))
+        else {
+            return;
+        };
+        if !self.received || route.sender.strong_count() != 1 || !route.token.reusable() {
+            return;
+        }
+        let Some(receiver) = self.receiver.take() else {
+            return;
+        };
+        if !receiver.is_empty() {
+            return;
+        }
+        if let Ok(mut idle) = registry.idle.try_lock()
+            && idle.len() < MAX_IDLE
+        {
+            idle.push(ResponseQueue {
+                token: route.token,
+                sender: route.sender,
+                receiver,
+            });
         }
     }
 }
@@ -87,6 +126,7 @@ impl Drop for PendingRequest {
 #[derive(Debug)]
 pub(in crate::client) struct PendingRequests {
     senders: DashMap<Itt, Route>,
+    idle: Mutex<Vec<ResponseQueue>>,
     response_queue_capacity: usize,
 }
 
@@ -95,6 +135,7 @@ impl PendingRequests {
         debug_assert!(response_queue_capacity > 0);
         Self {
             senders: DashMap::new(),
+            idle: Mutex::default(),
             response_queue_capacity,
         }
     }
@@ -111,17 +152,33 @@ impl PendingRequests {
             Entry::Occupied(_) => bail!("request already pending for itt={itt}"),
             Entry::Vacant(entry) => entry,
         };
-        let (tx, receiver) = mpsc::channel(self.response_queue_capacity);
-        let token = RequestToken::default();
+        let ResponseQueue {
+            token,
+            sender,
+            receiver,
+        } = self
+            .idle
+            .try_lock()
+            .ok()
+            .and_then(|mut idle| idle.pop())
+            .unwrap_or_else(|| {
+                let (sender, receiver) = mpsc::channel(self.response_queue_capacity);
+                ResponseQueue {
+                    token: RequestToken::default(),
+                    sender,
+                    receiver,
+                }
+            });
         entry.insert(Route {
             token: token.clone(),
-            sender: tx,
+            sender,
             task: None,
         });
         Ok(PendingRequest {
             token,
             itt,
-            receiver,
+            receiver: Some(receiver),
+            received: false,
             registry: Arc::downgrade(self),
         })
     }

@@ -13,6 +13,12 @@ impl RequestToken {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// After route removal only the route and receiver may hold this token.
+    /// A captured TaskRef must never match a later registration.
+    pub(super) fn reusable(&self) -> bool {
+        Arc::strong_count(&self.0) == 2 && !self.aborted()
+    }
+
     pub(super) fn abort(&self) {
         self.0.store(true, Ordering::Relaxed);
     }

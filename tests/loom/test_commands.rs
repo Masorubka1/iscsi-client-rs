@@ -50,3 +50,17 @@ fn cmd_sn_wraps_in_submission_order() {
         assert_eq!(*wire.lock().expect("wire"), [u32::MAX, 0]);
     });
 }
+
+#[test]
+fn captured_abort_prevents_token_reuse() {
+    loom::model(|| {
+        let route = RequestToken::default();
+        let receiver = route.clone();
+        let task = route.clone();
+        let abort = thread::spawn(move || task.abort());
+        assert!(!route.reusable());
+        abort.join().expect("abort");
+        assert!(receiver.aborted());
+        assert!(!route.reusable());
+    });
+}

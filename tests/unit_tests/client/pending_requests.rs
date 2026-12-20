@@ -174,15 +174,57 @@ async fn exchange_rejects_a_second_command_without_losing_the_first() -> Result<
 async fn stale_abort_cannot_unregister_a_new_command() -> Result<()> {
     let registry = Arc::new(PendingRequests::new(1));
     let itt = Itt::default();
-    let first = registry.register(itt)?;
+    let mut first = registry.register(itt)?;
     assert!(registry.task(itt).is_err());
     first.mark_sent(0.into(), 17.into());
     let task = registry.task(itt)?;
+    registry.deliver(itt, response(0)).await?;
+    first.recv().await?;
     drop(first);
     let mut second = registry.register(itt)?;
     second.mark_sent(0.into(), 18.into());
     registry.complete_abort(task);
     registry.deliver(itt, response(1)).await?;
     assert_eq!(second.recv().await?.payload[0], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recycled_queue_never_leaks_replies_or_task_state() -> Result<()> {
+    let registry = Arc::new(PendingRequests::new(2));
+    let itt = Itt::default();
+    for step in 0..96 {
+        let mut request = registry.register(itt)?;
+        assert!(registry.task(itt).is_err());
+        request.mark_sent(0.into(), 17.into());
+        registry.deliver(itt, response(step)).await?;
+        assert_eq!(request.recv().await?.payload[0], step);
+        if step == 40 {
+            registry.deliver(itt, response(255)).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_a_busy_route_releases_the_blocked_sender() -> Result<()> {
+    let registry = Arc::new(PendingRequests::new(1));
+    let itt = Itt::default();
+    let mut old = registry.register(itt)?;
+    registry.deliver(itt, response(1)).await?;
+    old.recv().await?;
+    registry.deliver(itt, response(2)).await?;
+    let mut blocked = std::pin::pin!(registry.deliver(itt, response(3)));
+    assert!(
+        blocked
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(old);
+    let mut new = registry.register(itt)?;
+    assert!(blocked.await.is_err());
+    registry.deliver(itt, response(4)).await?;
+    assert_eq!(new.recv().await?.payload[0], 4);
     Ok(())
 }
