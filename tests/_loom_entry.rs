@@ -9,7 +9,7 @@
 // atomics. ITT tests use the instrumented implementation from the library
 // itself.
 mod sync {
-    pub(crate) use loom::sync::atomic::{AtomicBool, Ordering};
+    pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 }
 #[path = "../src/client/connection/state.rs"]
 mod connection_state;
@@ -36,3 +36,8 @@ mod request_token;
 mod submission;
 #[path = "loom/test_commands.rs"]
 mod test_commands;
+
+#[path = "../src/client/recycle.rs"]
+mod recycle;
+#[path = "loom/test_recycle.rs"]
+mod test_recycle;

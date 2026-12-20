@@ -70,7 +70,7 @@ const OWNED_FRAME_MIN: usize = 4096;
 /// Exact capacities keep BytesMut::freeze on its unshared Vec path.
 /// At most 32 buffers of 256 KiB plus digests per connection.
 #[derive(Debug, Default)]
-pub(super) struct ReadBuffers(std::sync::Mutex<Vec<BytesMut>>);
+pub(super) struct ReadBuffers(super::recycle::RecyclePool<BytesMut>);
 
 impl ReadBuffers {
     pub(super) fn put(&self, mut data: Vec<u8>) {
@@ -80,23 +80,17 @@ impl ReadBuffers {
         {
             return;
         }
-        let Ok(mut buffers) = self.0.try_lock() else {
-            return;
-        };
-        if buffers.len() == 32 {
-            // Evict the oldest size when the workload changes.
-            buffers.remove(0);
-        }
         data.resize(data.capacity(), 0);
         let mut buf = BytesMut::from(Bytes::from(data));
         buf.clear();
-        buffers.push(buf);
+        self.0.put(buf.capacity() as u32, buf);
     }
 
     pub(super) fn take(&self, size: usize) -> Option<BytesMut> {
-        let mut buffers = self.0.try_lock().ok()?;
-        let i = buffers.iter().rposition(|buf| buf.capacity() == size)?;
-        Some(buffers.swap_remove(i))
+        if !(OWNED_FRAME_MIN..=256 * 1024 + 8).contains(&size) {
+            return None;
+        }
+        self.0.take(size as u32)
     }
 }
 
@@ -104,7 +98,7 @@ impl ReadBuffers {
 /// belong to the connection using this transport.
 #[derive(Debug)]
 pub(super) struct Transport {
-    pub(super) read_buffers: std::sync::OnceLock<ReadBuffers>,
+    pub(super) read_buffers: ReadBuffers,
     reader: Mutex<OwnedReadHalf>,
     writer: Mutex<OwnedWriteHalf>,
     timeout: Duration,
@@ -185,8 +179,7 @@ impl Transport {
             // ERL1 may have already read the AHS and header digest into scratch.
             if scratch.is_empty()
                 && matches!(header, Pdu::ScsiDataIn(_))
-                && let Some(buf) =
-                    self.read_buffers.get().and_then(|pool| pool.take(size))
+                && let Some(buf) = self.read_buffers.take(size)
             {
                 *scratch = buf;
             }

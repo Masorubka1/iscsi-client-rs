@@ -23,10 +23,7 @@ use crate::{
 
 impl ClientConnection {
     pub(crate) fn recycle_read_buffer(&self, data: Vec<u8>) {
-        self.transport
-            .read_buffers
-            .get_or_init(Default::default)
-            .put(data);
+        self.transport.read_buffers.put(data);
     }
 
     pub(crate) async fn read_response_raw<T: BasicHeaderSegment + Debug>(

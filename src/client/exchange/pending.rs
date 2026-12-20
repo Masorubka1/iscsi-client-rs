@@ -4,7 +4,7 @@
 // Copyright (C) 2012-2025 Andrei Maltsev
 
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -16,7 +16,7 @@ use request_token::RequestToken;
 use tokio::sync::mpsc;
 
 use crate::{
-    client::transport::RawPdu,
+    client::{recycle::RecyclePool, transport::RawPdu},
     models::identifiers::{CmdSn, Itt, Lun},
 };
 
@@ -42,9 +42,7 @@ pub(in crate::client) struct TaskRef {
     token: RequestToken,
 }
 
-// Limit retained channel storage per connection, independent of peak queue
-// depth.
-const MAX_IDLE: usize = 32;
+const RESPONSE_QUEUE: u32 = 1;
 
 #[derive(Debug)]
 struct ResponseQueue {
@@ -111,22 +109,21 @@ impl Drop for PendingRequest {
         if !receiver.is_empty() {
             return;
         }
-        if let Ok(mut idle) = registry.idle.try_lock()
-            && idle.len() < MAX_IDLE
-        {
-            idle.push(ResponseQueue {
+        registry.idle.put(
+            RESPONSE_QUEUE,
+            ResponseQueue {
                 token: route.token,
                 sender: route.sender,
                 receiver,
-            });
-        }
+            },
+        );
     }
 }
 
 #[derive(Debug)]
 pub(in crate::client) struct PendingRequests {
     senders: DashMap<Itt, Route>,
-    idle: Mutex<Vec<ResponseQueue>>,
+    idle: RecyclePool<ResponseQueue>,
     response_queue_capacity: usize,
 }
 
@@ -135,7 +132,7 @@ impl PendingRequests {
         debug_assert!(response_queue_capacity > 0);
         Self {
             senders: DashMap::new(),
-            idle: Mutex::default(),
+            idle: RecyclePool::default(),
             response_queue_capacity,
         }
     }
@@ -156,19 +153,14 @@ impl PendingRequests {
             token,
             sender,
             receiver,
-        } = self
-            .idle
-            .try_lock()
-            .ok()
-            .and_then(|mut idle| idle.pop())
-            .unwrap_or_else(|| {
-                let (sender, receiver) = mpsc::channel(self.response_queue_capacity);
-                ResponseQueue {
-                    token: RequestToken::default(),
-                    sender,
-                    receiver,
-                }
-            });
+        } = self.idle.take(RESPONSE_QUEUE).unwrap_or_else(|| {
+            let (sender, receiver) = mpsc::channel(self.response_queue_capacity);
+            ResponseQueue {
+                token: RequestToken::default(),
+                sender,
+                receiver,
+            }
+        });
         entry.insert(Route {
             token: token.clone(),
             sender,

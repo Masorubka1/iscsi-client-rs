@@ -6,6 +6,7 @@
 pub mod connection;
 mod exchange;
 pub mod pool;
+mod recycle;
 pub mod session;
 mod transport;
 
