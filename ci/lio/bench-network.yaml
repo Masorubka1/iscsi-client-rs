@@ -1,0 +1,10 @@
+version: 2
+ethernets:
+  packages:
+    match:
+      macaddress: "52:54:00:12:34:55"
+    dhcp4: true
+  benchmark:
+    match:
+      macaddress: "52:54:00:12:34:56"
+    addresses: [192.0.2.2/30]

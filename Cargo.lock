@@ -479,6 +479,7 @@ dependencies = [
  "fastrace",
  "fastrace-tracing",
  "hex",
+ "libc",
  "loom",
  "md-5",
  "once_cell",

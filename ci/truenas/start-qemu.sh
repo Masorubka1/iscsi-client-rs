@@ -10,7 +10,16 @@ readonly SYSTEM_DISK="${WORK_DIR}/system.qcow2"
 readonly DATA_DISK="${WORK_DIR}/data.qcow2"
 readonly QEMU_LOG="${WORK_DIR}/qemu.log"
 readonly PID_FILE="${WORK_DIR}/qemu.pid"
-readonly API_PORT="${TRUENAS_API_PORT:-8084}"
+API_PORT="${TRUENAS_API_PORT:-8084}"
+API_HOST=127.0.0.1
+iscsi_port=$HOST_PORT
+netdev="user,id=net0,hostfwd=tcp:127.0.0.1:${API_PORT}-:80,hostfwd=tcp:127.0.0.1:${HOST_PORT}-:3260"
+if [[ ${ISCSI_BENCH_TAP:-} == 1 ]]; then
+  netdev=tap,id=net0,ifname=iscsi-bench0,script=no,downscript=no,vhost=on
+  API_HOST=192.0.2.2
+  API_PORT=80
+  iscsi_port=3260
+fi
 readonly ROOT_PASSWORD="${TRUENAS_ROOT_PASSWORD:-truenasRoot123}"
 readonly QEMU_ACCEL="${TRUENAS_QEMU_ACCEL:-tcg}"
 
@@ -32,8 +41,8 @@ wait_for_port() {
   local label="$2"
 
   for attempt in $(seq 1 240); do
-    if nc -z 127.0.0.1 "${port}" >/dev/null 2>&1; then
-      echo "${label} is reachable on 127.0.0.1:${port}"
+    if nc -z "$API_HOST" "${port}" >/dev/null 2>&1; then
+      echo "${label} is reachable on ${API_HOST}:${port}"
       return 0
     fi
 
@@ -127,7 +136,7 @@ start_vm() {
     -drive "if=virtio,format=qcow2,file=${SYSTEM_DISK}" \
     -drive "if=virtio,format=qcow2,file=${DATA_DISK}" \
     "${cdrom_args[@]}" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${API_PORT}-:80,hostfwd=tcp:127.0.0.1:${HOST_PORT}-:3260" \
+    -netdev "$netdev" \
     -device virtio-net-pci,netdev=net0
 }
 
@@ -141,20 +150,20 @@ qemu-img create -q -f qcow2 "${DATA_DISK}" 8G
 
 start_vm installer
 wait_for_port "${API_PORT}" "TrueNAS installer API"
-wait_for_ws "ws://127.0.0.1:${API_PORT}/ws" "TrueNAS installer API"
+wait_for_ws "ws://${API_HOST}:${API_PORT}/ws" "TrueNAS installer API"
 
 python3 ci/truenas/install_truenas.py \
-  --url "ws://127.0.0.1:${API_PORT}/ws" \
+  --url "ws://${API_HOST}:${API_PORT}/ws" \
   --password "${ROOT_PASSWORD}"
 
 wait_for_exit "TrueNAS installer VM"
 
 start_vm system
 wait_for_port "${API_PORT}" "TrueNAS middleware API"
-wait_for_ws "ws://127.0.0.1:${API_PORT}/api/current" "TrueNAS middleware API"
+wait_for_ws "ws://${API_HOST}:${API_PORT}/api/current" "TrueNAS middleware API"
 
 python3 ci/truenas/bootstrap_truenas.py \
-  --url "ws://127.0.0.1:${API_PORT}/api/current" \
+  --url "ws://${API_HOST}:${API_PORT}/api/current" \
   --password "${ROOT_PASSWORD}"
 
-wait_for_port "${HOST_PORT}" "TrueNAS iSCSI target"
+wait_for_port "$iscsi_port" "TrueNAS iSCSI target"
