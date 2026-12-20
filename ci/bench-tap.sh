@@ -12,7 +12,6 @@ if [[ $1 == stop ]]; then
     exit
 fi
 sudo modprobe vhost_net
-sudo setfacl -m "u:$(id -un):rw" /dev/vhost-net
 sudo ip tuntap add dev "$tap" mode tap user "$(id -un)"
 sudo ip addr add 192.0.2.1/30 dev "$tap"
 sudo ip link set "$tap" up

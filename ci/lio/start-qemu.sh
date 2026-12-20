@@ -14,7 +14,7 @@ readonly QEMU_ACCEL="${LIO_QEMU_ACCEL:-tcg}"
 
 case "${QEMU_ACCEL}" in
   kvm)
-    if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    if [[ ${ISCSI_BENCH_TAP:-} != 1 && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]]; then
       echo "KVM requested, but /dev/kvm is not accessible" >&2
       exit 1
     fi
@@ -49,6 +49,9 @@ if [[ ${ISCSI_BENCH_TAP:-} == 1 ]]; then
 fi
 cloud-localds "${seed_args[@]}" "${SEED_IMAGE}" "${USER_DATA}" ci/lio/meta-data
 
+if [[ ${ISCSI_BENCH_TAP:-} == 1 && $QEMU_ACCEL == kvm ]]; then
+  bash ci/bench-kvm.sh
+fi
 qemu-system-x86_64 \
   -accel "${QEMU_ACCEL}" \
   -machine q35 \

@@ -57,7 +57,8 @@ for bs in "${sizes[@]}"; do
       for trial in 1 2 3; do
         ramp=0
         if [[ $trial == 1 ]]; then ramp=5; fi
-        sudo fio --name=baseline --filename="$dev" --allow_file_create=0 \
+        echo "fio $profile $op $bs bytes QD $depth trial $trial/3"
+        sudo taskset -c "${BENCH_CPUS:?}" fio --name=baseline --filename="$dev" --allow_file_create=0 \
           --ioengine=libaio --direct=1 --size=64M --time_based --runtime="$runtime" \
           --ramp_time="$ramp" --rw="$op" --bs="$bs" --iodepth="$depth" \
           --percentile_list=50:99 --lat_percentiles=1 --output-format=json |
@@ -67,7 +68,7 @@ for bs in "${sizes[@]}"; do
             [$profile,$block,("fio_"+$op),$bs,$depth,.total_ios,.iops,
              (.bw_bytes/1048576),(.lat_ns.percentile["50.000000"]/1000),
              (.lat_ns.percentile["99.000000"]/1000),"","","full",$trial,
-             (.runtime/1000),$runtime] | @csv' >> "$results"
+             (.runtime/1000),$runtime] | @csv' | tee -a "$results"
       done
     done
   done

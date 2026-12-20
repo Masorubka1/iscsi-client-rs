@@ -78,11 +78,12 @@ pool.execute_with_ctx(tsih, cid, move |env| {
 
 ```rust
 use iscsi_client_rs::{
+    models::identifiers::Lun,
     scsi_cdb::Read10,
     state_machine::read_states::ReadCtx,
 };
 
-let lun = 1u64 << 48;
+let lun = Lun::new(1u64 << 48);
 let blocks = 64u16;
 let block_size = 4096u32;
 let read_len = u32::from(blocks) * block_size;
@@ -99,19 +100,20 @@ let _data = out.data;
 
 ```rust
 use iscsi_client_rs::{
+    models::identifiers::Lun,
     scsi_cdb::Write10,
     state_machine::write_states::WriteCtx,
 };
 
-let lun = 1u64 << 48;
+let lun = Lun::new(1u64 << 48);
 let blocks = 64u16;
 let block_size = 4096u32;
-let mut payload = vec![0u8; (u32::from(blocks) * block_size) as usize];
+let payload = vec![0u8; (u32::from(blocks) * block_size) as usize];
 
 let cdb = Write10::new(0, blocks).build();
 
-pool.execute_with_ctx(tsih, cid, move |env| {
-    WriteCtx::from_execute_env(env, lun, cdb, payload)
+pool.execute_with_ctx(tsih, cid, |env| {
+    WriteCtx::from_slice(env, lun, cdb, &payload)
 })
 .await?;
 ```
@@ -264,7 +266,10 @@ benchmark at an existing disk.
 runners. PRs, pushes and release tags never run benchmarks. Each request size
 runs in a separate job. Allow about 2 hours 16 minutes
 plus setup per plain job, including fio. The client and fio use the same
-runner and disk within each job.
+runner and disk within each job. Up to three jobs measure I/O concurrently.
+The client uses at most two Tokio workers. On multi-CPU hosts the benchmark
+processes leave one logical CPU outside their affinity masks. Kernel threads
+and interrupts may still use it. Each benchmark VM has two vCPUs.
 LIO and TrueNAS benchmarks use a private TAP interface with vhost-net.
 LIO retains a separate NIC for package installation. The benchmark
 connects directly to the VM.
@@ -276,7 +281,9 @@ the time to drain outstanding requests. The summary shows the median of
 each metric across trials. The 64 MiB working set can fit in cache.
 Results measure the whole I/O path and do not establish durable disk speed.
 
-* `WRITE` includes copying the precomputed pseudorandom payload.
+* `WRITE` borrows the precomputed payload via `WriteCtx::from_slice`.
+  The caller keeps the buffer alive until the operation completes.
+  Immediate data can still be copied into the command PDU.
 * `READ_VERIFIED` checks contents after the latency timer stops. Verification
   is included in throughput. `READ` checks length only.
 * `FIO_READ` and `FIO_WRITE` use open-iscsi and direct libaio on the same
@@ -285,6 +292,10 @@ Results measure the whole I/O path and do not establish durable disk speed.
 * CPU is process time divided by wall time (100% per core). Allocation
   counts include reallocations, Tokio and the harness. Counting adds an
   atomic operation per allocation to the benchmark binary only.
+
+The **Client vs fio** table reports `(client MiB/s / fio MiB/s - 1) × 100`
+for matching READ and WRITE trials. Positive values mean higher client
+throughput. READ_VERIFIED and profiles without fio are excluded.
 
 Open **Summary → Benchmark comparison** for IOPS, MiB/s, p50/p99 latency,
 CPU and allocations per operation. CI retains raw CSV trials in

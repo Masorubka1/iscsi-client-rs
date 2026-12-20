@@ -40,6 +40,7 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         profile: [tgt-plain, lio-plain, lio-crc, lio-erl1, truenas-plain]
         bytes: [4096, 65536, 262144]
@@ -67,15 +68,25 @@ jobs:
           chmod +x ci-artifacts/iscsi-bench
           sudo apt-get update
           sudo apt-get install -y open-iscsi fio
-      - name: Run TGT in Docker
+          python3 - <<'PYTHON'
+          import os
+          cpus = sorted(os.sched_getaffinity(0))
+          if len(cpus) > 1:
+              cpus.pop()
+          print("Benchmark CPUs", cpus)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print("BENCH_CPUS=" + ",".join(map(str, cpus)), file=env)
+              print("TOKIO_WORKER_THREADS=" + str(min(2, len(cpus))), file=env)
+          PYTHON
+      - name: Start TGT in Docker
+        id: tgt
         if: matrix.profile == 'tgt-plain'
-        run: bash ci/bench.sh ./ci-artifacts/iscsi-bench
+        run: bash ci/bench.sh --start-ci
 
       - name: Prepare VM and isolated network
         if: matrix.profile != 'tgt-plain'
         run: |
           sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils netcat-openbsd dnsmasq-base acl
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           bash ci/bench-tap.sh "${ISCSI_BENCH_PROFILE%%-*}"
 
       - name: Cache Ubuntu cloud image
@@ -99,7 +110,7 @@ jobs:
         env:
           LIO_QEMU_ACCEL: kvm
         run: |
-          bash ci/lio/start-qemu.sh \
+          taskset -c "$BENCH_CPUS" bash ci/lio/start-qemu.sh \
             "${RUNNER_TEMP}/ubuntu-24.04-server-cloudimg-amd64.img" \
             "${ISCSI_BENCH_PROFILE#lio-}" \
             "$ISCSI_BENCH_DISPOSABLE_PORT"
@@ -125,19 +136,22 @@ jobs:
         env:
           TRUENAS_QEMU_ACCEL: kvm
         run: |
-          bash ci/truenas/start-qemu.sh \
+          taskset -c "$BENCH_CPUS" bash ci/truenas/start-qemu.sh \
             "${RUNNER_TEMP}/TrueNAS-SCALE-25.10.4.iso" \
             "$ISCSI_BENCH_DISPOSABLE_PORT"
 
-      - name: Measure VM I/O
+      - name: Check VM network
         if: matrix.profile != 'tgt-plain'
         run: |
           ip route get 192.0.2.2 | grep -qw iscsi-bench0
           nc -z -w 5 192.0.2.2 3260
-          ./ci-artifacts/iscsi-bench
-          if [[ $ISCSI_BENCH_PROFILE == *-plain ]]; then
-            bash ci/bench-fio.sh
-          fi
+
+      - name: Measure Rust client
+        run: taskset -c "$BENCH_CPUS" ./ci-artifacts/iscsi-bench
+
+      - name: Measure fio with open-iscsi
+        if: endsWith(matrix.profile, '-plain')
+        run: bash ci/bench-fio.sh
 
       - uses: actions/upload-artifact@v7
         if: success() || (failure() && hashFiles('target/iscsi-bench.csv') != '')
@@ -147,6 +161,11 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Stop TGT
+        if: always() && steps.tgt.outputs.container
+        env:
+          CONTAINER: ${{ steps.tgt.outputs.container }}
+        run: docker stop "$CONTAINER"
       - name: Stop VM
         if: always() && matrix.profile != 'tgt-plain'
         run: bash "ci/${ISCSI_BENCH_PROFILE%%-*}/stop-qemu.sh"
