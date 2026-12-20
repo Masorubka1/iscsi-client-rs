@@ -44,10 +44,10 @@ impl Session {
     pub async fn execute_with_ctx<Ctx, Res, Build>(
         self: &Arc<Self>,
         cid: Cid,
-        build: Build,
+        mut build: Build,
     ) -> Result<Res>
     where
-        Build: Fn(ExecuteEnv) -> Ctx,
+        Build: FnMut(ExecuteEnv) -> Ctx,
         Ctx: StateMachineCtx<Ctx, Res>,
     {
         #[cfg(feature = "profiling-puffin")]

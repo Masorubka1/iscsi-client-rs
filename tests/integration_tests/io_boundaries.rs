@@ -88,6 +88,16 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
             .await
             .with_context(|| format!("READ boundary blocks={blocks}"))?;
         assert_eq!(read.data, payload, "boundary payload mismatch");
+        let mut previous = read.data;
+        previous.fill(0xa5);
+        let repeated = pool
+            .execute_with_ctx(tsih, Cid::ZERO, |env| {
+                let cdb = Read10::new(lba, blocks as u16).build();
+                ReadCtx::from_execute_env(env, lun, byte_len as u32, cdb)
+                    .with_buffer(std::mem::take(&mut previous))
+            })
+            .await?;
+        assert_eq!(repeated.data, payload, "recycled READ mismatch");
         lba += blocks as u32 + 8;
     }
 

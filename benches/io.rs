@@ -70,6 +70,7 @@ async fn batch(
             let mut latencies = Vec::new();
             let slots = REGION / bytes;
             let mut index = lane;
+            let mut previous = Vec::new();
             while match limit {
                 Limit::Until(end) => Instant::now() < end,
                 Limit::Count(count) => index < count,
@@ -92,6 +93,7 @@ async fn batch(
                     let read = session
                         .execute_with_ctx(Cid::ZERO, |env| {
                             ReadCtx::from_execute_env(env, disk.lun, bytes as u32, cdb)
+                                .with_buffer(std::mem::take(&mut previous))
                         })
                         .await?;
                     latencies.push(started.elapsed());
@@ -99,6 +101,7 @@ async fn batch(
                     if matches!(op, Operation::ReadVerified) {
                         ensure!(read.data[..] == *pattern, "read mismatch at LBA {lba}");
                     }
+                    previous = read.data;
                 }
             }
             Ok::<_, anyhow::Error>(latencies)

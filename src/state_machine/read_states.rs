@@ -89,6 +89,19 @@ impl<'a> ReadCtx<'a> {
         )
     }
 
+    /// Offers a previous read result for reuse on this connection. Concurrent
+    /// reads may exchange buffers. The returned data always belongs to this
+    /// READ.
+    pub fn with_buffer(mut self, mut data: Vec<u8>) -> Self {
+        if self.read_len > self.conn.cfg.login.flow.max_recv_data_segment_length {
+            data.clear();
+            self.rt.acc = data;
+        } else {
+            self.conn.recycle_read_buffer(data);
+        }
+        self
+    }
+
     pub fn new(
         conn: Arc<ClientConnection>,
         lun: Lun,
@@ -195,12 +208,12 @@ impl ReadWait {
         let pdu_local = match op {
             Opcode::ScsiDataIn => Ok(ReadPdu::DataIn({
                 let mut pdu = p_any.rebind_pdu::<ScsiDataIn>()?;
-                pdu.parse_with_buff(&data)?;
+                pdu.parse_owned(data)?;
                 pdu
             })),
             Opcode::ScsiCommandResp => Ok(ReadPdu::CmdResp({
                 let mut pdu = p_any.rebind_pdu::<ScsiCommandResponse>()?;
-                pdu.parse_with_buff(&data)?;
+                pdu.parse_owned(data)?;
                 pdu
             })),
             other => anyhow::bail!("unexpected PDU opcode for read path: {other:?}"),

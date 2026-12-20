@@ -98,7 +98,7 @@ impl Pool {
         build: Build,
     ) -> Result<Res>
     where
-        Build: Fn(ExecuteEnv) -> Ctx,
+        Build: FnMut(ExecuteEnv) -> Ctx,
         Ctx: StateMachineCtx<Ctx, Res>,
     {
         let session = self.session(tsih)?;

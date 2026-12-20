@@ -406,14 +406,19 @@ where
     /// Returns a slice of the PDU's data segment.
     pub fn data(&self) -> Result<&[u8]>
     where T: FromBytes + ZeroCopyType {
+        self.payload
+            .get(self.data_range()?)
+            .context("failed to get slice payload")
+    }
+
+    fn data_range(&self) -> Result<std::ops::Range<usize>>
+    where T: FromBytes + ZeroCopyType {
         let header = self.header_view()?;
         let ahs_len = header.get_ahs_length_bytes();
         let hd = header.get_header_diggest(self.enable_header_digest);
         let data_len = header.get_data_length_bytes();
         let total = ahs_len + pad_len(ahs_len) + hd;
-        self.payload
-            .get(total..total + data_len)
-            .context("failed to get slice payload")
+        Ok(total..total + data_len)
     }
 
     /// Rebinds the PDU to a different header type.
@@ -439,14 +444,26 @@ where T: BasicHeaderSegment + FromBytes + ZeroCopyType
     /// Move a verified data segment out of its frame, excluding padding and
     /// digests.
     pub(crate) fn into_data(self) -> Result<Vec<u8>> {
-        let data = self.data()?;
-        let bytes = self.payload.slice_ref(data);
-        drop(self);
-        Ok(bytes.into())
+        let range = self.data_range()?;
+        anyhow::ensure!(
+            range.end <= self.payload.len(),
+            "failed to get slice payload"
+        );
+        // Slicing Bytes first would promote a uniquely owned Vec to shared storage.
+        let mut data: Vec<u8> = self.payload.into();
+        if range.start != 0 {
+            data.copy_within(range.clone(), 0);
+        }
+        data.truncate(range.len());
+        Ok(data)
     }
 
     /// Parses the PDU payload from an immutable buffer, verifying digests.
     pub fn parse_with_buff(&mut self, buf: &Bytes) -> Result<()> {
+        self.parse_owned(buf.clone())
+    }
+
+    pub(crate) fn parse_owned(&mut self, buf: Bytes) -> Result<()> {
         let tn = type_name::<T>();
 
         let h = self.header_view().context("parsing without header_buf")?;
@@ -464,7 +481,8 @@ where T: BasicHeaderSegment + FromBytes + ZeroCopyType
             bail!("{tn}: buffer too small: have {}, need {}", buf.len(), need);
         }
 
-        self.payload = buf.clone();
+        self.payload = buf;
+        let buf = &self.payload;
 
         let mut off = 0usize;
         off += ahs_len + ahs_pad;

@@ -98,6 +98,13 @@ let out = pool.execute_with_ctx(tsih, cid, move |env| {
 let _data = out.data;
 ```
 
+For repeated READs, keep a `Vec<u8>` per worker and chain
+`.with_buffer(std::mem::take(&mut previous))` on the next `ReadCtx` inside
+the builder. After consuming the result, set `previous = out.data`.
+The connection can reuse up to 32 matching frames (4–256 KiB plus digests).
+Concurrent requests may exchange buffers. Larger multi-segment reads can
+reuse the vector to assemble the result. The benchmark uses this option.
+
 ```rust
 use iscsi_client_rs::{
     models::identifiers::Lun,

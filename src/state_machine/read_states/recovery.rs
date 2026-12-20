@@ -94,12 +94,11 @@ impl Recovery {
         mut pdu: PduResponse<ScsiDataIn>,
         data: Bytes,
     ) -> Result<bool> {
-        let valid = match pdu.parse_with_buff(&data) {
+        let valid = match pdu.parse_owned(data) {
             Ok(()) => true,
             Err(error) if error.is::<DataDigestMismatch>() => false,
             Err(error) => return Err(error),
         };
-        drop(data);
         let h = pdu.header_view()?;
         let sn = h.data_sn.get();
         if h.flags.s() && valid && self.tag == 0 {
@@ -234,7 +233,7 @@ pub(super) async fn receive(ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> Result<
             Opcode::Reject => {
                 let mut reject =
                     pdu.rebind_pdu::<crate::models::reject::response::RejectPdu>()?;
-                reject.parse_with_buff(&data)?;
+                reject.parse_owned(data)?;
                 ensure!(
                     reject.data()?[0] == Opcode::SnackReq as u8,
                     "READ command rejected"
@@ -244,7 +243,7 @@ pub(super) async fn receive(ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> Result<
             },
             Opcode::ScsiCommandResp => {
                 let mut response = pdu.rebind_pdu::<ScsiCommandResponse>()?;
-                response.parse_with_buff(&data)?;
+                response.parse_owned(data)?;
                 let h = response.header_view()?;
                 if !recovery.rejected && h.snack_tag.get() != recovery.tag {
                     continue;

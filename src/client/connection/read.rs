@@ -22,6 +22,13 @@ use crate::{
 };
 
 impl ClientConnection {
+    pub(crate) fn recycle_read_buffer(&self, data: Vec<u8>) {
+        self.transport
+            .read_buffers
+            .get_or_init(Default::default)
+            .put(data);
+    }
+
     pub(crate) async fn read_response_raw<T: BasicHeaderSegment + Debug>(
         &self,
         pending: &mut PendingRequest,
@@ -91,7 +98,7 @@ impl ClientConnection {
         if pdu.header_buf[0] == 0x3f {
             bail!("target rejected PDU, reason {:#04x}", pdu.header_buf[2]);
         }
-        if let Err(error) = pdu.parse_with_buff(&data) {
+        if let Err(error) = pdu.parse_owned(data) {
             self.poison(format!("invalid response PDU: {error}"));
             return Err(error);
         }

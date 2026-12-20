@@ -65,10 +65,46 @@ pub(super) struct IncomingPdu {
     pub pdu: RawPdu,
 }
 
+const OWNED_FRAME_MIN: usize = 4096;
+
+/// Exact capacities keep BytesMut::freeze on its unshared Vec path.
+/// At most 32 buffers of 256 KiB plus digests per connection.
+#[derive(Debug, Default)]
+pub(super) struct ReadBuffers(std::sync::Mutex<Vec<BytesMut>>);
+
+impl ReadBuffers {
+    pub(super) fn put(&self, mut data: Vec<u8>) {
+        // into_data truncates up to two CRC32C words from a block-aligned frame.
+        if data.capacity() - data.len() > 8
+            || !(OWNED_FRAME_MIN..=256 * 1024 + 8).contains(&data.capacity())
+        {
+            return;
+        }
+        let Ok(mut buffers) = self.0.try_lock() else {
+            return;
+        };
+        if buffers.len() == 32 {
+            // Evict the oldest size when the workload changes.
+            buffers.remove(0);
+        }
+        data.resize(data.capacity(), 0);
+        let mut buf = BytesMut::from(Bytes::from(data));
+        buf.clear();
+        buffers.push(buf);
+    }
+
+    pub(super) fn take(&self, size: usize) -> Option<BytesMut> {
+        let mut buffers = self.0.try_lock().ok()?;
+        let i = buffers.iter().rposition(|buf| buf.capacity() == size)?;
+        Some(buffers.swap_remove(i))
+    }
+}
+
 /// Owns the socket and its framing rules. Session state and response routing
 /// belong to the connection using this transport.
 #[derive(Debug)]
 pub(super) struct Transport {
+    pub(super) read_buffers: std::sync::OnceLock<ReadBuffers>,
     reader: Mutex<OwnedReadHalf>,
     writer: Mutex<OwnedWriteHalf>,
     timeout: Duration,
@@ -90,6 +126,7 @@ impl Transport {
         stream.set_nodelay(true)?;
         let (reader, writer) = stream.into_split();
         Ok(Self {
+            read_buffers: Default::default(),
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             timeout: cfg.runtime.timeout_connection,
@@ -145,11 +182,19 @@ impl Transport {
         let payload = if size == 0 {
             Bytes::new()
         } else {
+            // ERL1 may have already read the AHS and header digest into scratch.
+            if scratch.is_empty()
+                && matches!(header, Pdu::ScsiDataIn(_))
+                && let Some(buf) =
+                    self.read_buffers.get().and_then(|pool| pool.take(size))
+            {
+                *scratch = buf;
+            }
             self.read_until(&mut reader, scratch, size, "read payload")
                 .await?;
             // Transfer large buffers outright so a single Data-In can become
             // the caller's Vec without sharing storage with the next frame.
-            if size >= 4096 {
+            if size >= OWNED_FRAME_MIN {
                 std::mem::take(scratch).freeze()
             } else {
                 scratch.split().freeze()
