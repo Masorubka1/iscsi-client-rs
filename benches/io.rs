@@ -149,6 +149,13 @@ async fn main() -> Result<()> {
         );
     }
     let full = std::env::var("ISCSI_BENCH_FULL").as_deref() == Ok("1");
+    let sizes: &[usize] = match std::env::var("ISCSI_BENCH_BYTES").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("all") => &[4096, 65536, 262144],
+        Ok("4096") if full => &[4096],
+        Ok("65536") if full => &[65536],
+        Ok("262144") if full => &[262144],
+        _ => anyhow::bail!("invalid ISCSI_BENCH_BYTES"),
+    };
     if full && profile != "tgt-plain" {
         ensure!(
             std::env::var("ISCSI_BENCH_TAP").as_deref() == Ok("1"),
@@ -191,8 +198,9 @@ async fn main() -> Result<()> {
     writeln!(
         csv,
         "profile,block_bytes,operation,bytes,queue_depth,operations,iops,mib_s,p50_us,\
-         p99_us,cpu_pct,allocs_per_op,mode,trial,seconds"
+         p99_us,cpu_pct,allocs_per_op,mode,trial,seconds,trial_seconds"
     )?;
+    let trial_seconds = if full { 180 } else { 0 };
     let mode = if full { "full" } else { "smoke" };
     if full {
         // Timed writes may stop before covering every block.
@@ -206,7 +214,7 @@ async fn main() -> Result<()> {
         )
         .await?;
     }
-    for bytes in [4096, 65536, 262144] {
+    for &bytes in sizes {
         for depth in [1, 8, 32] {
             for op in [Operation::Write, Operation::ReadVerified, Operation::Read] {
                 if !full && matches!(op, Operation::Read) {
@@ -223,7 +231,7 @@ async fn main() -> Result<()> {
                     let cpu = metrics::cpu_seconds();
                     let start = Instant::now();
                     let limit = if full {
-                        Limit::Until(start + Duration::from_secs(30))
+                        Limit::Until(start + Duration::from_secs(trial_seconds))
                     } else {
                         Limit::Count((REGION / bytes).min(2048))
                     };
@@ -245,7 +253,7 @@ async fn main() -> Result<()> {
                     let row = format!(
                         "{profile},{block},{op},{bytes},{depth},{count},{iops:.2},{mib:.\
                          2},{p50:.2},{p99:.2},{cpu_pct:.2},{allocs:.3},{mode},{trial},\
-                         {seconds:.4}"
+                         {seconds:.4},{trial_seconds}"
                     );
                     println!("{row}");
                     writeln!(csv, "{row}")?;

@@ -39,7 +39,8 @@ def load(directory):
         full = first.get("mode") == "full"
         if set(trials) != ({1, 2, 3} if full else {1}):
             raise ValueError(f"Incomplete trials: {key}")
-        if any(r["block_bytes"] != first["block_bytes"] or r.get("mode") != first.get("mode")
+        if any(r.get("trial_seconds") != first.get("trial_seconds") or
+               r["block_bytes"] != first["block_bytes"] or r.get("mode") != first.get("mode")
                for r in trials.values()):
             raise ValueError(f"Inconsistent trials: {key}")
         row = first.copy()
@@ -56,7 +57,9 @@ def cell(row, base, metric):
     value = float(row[metric])
     result = f"{value:,.2f}"
     fields = ("mode", "block_bytes")
-    if row.get("mode") != "full":
+    if row.get("mode") == "full":
+        fields += ("trial_seconds",)
+    else:
         fields += ("operations",)
     if base and base.get(metric) and all(row.get(k) == base.get(k) for k in fields):
         previous = float(base[metric])
@@ -72,10 +75,11 @@ def render(current, baseline, link):
         return
     mode = next(iter(current.values())).get("mode")
     if mode == "full":
-        print("Median of 3 × 30 s after 5 s warmup. READ_VERIFIED checks payloads. FIO uses the kernel initiator.")
+        print("Median of 3 × 180 s after 5 s warmup. READ_VERIFIED checks payloads. FIO uses the kernel initiator.")
     else:
         print("Short smoke test. Timing is indicative only.")
-    if baseline and any(r.get("mode") == mode for r in baseline.values()):
+    if any(r.get("mode") == mode and (mode != "full" or r.get("trial_seconds") == "180")
+           for r in baseline.values()):
         print(f"Changes vs {link}. Only matching workloads are compared.")
     else:
         print("No compatible main baseline available. Showing absolute values.")

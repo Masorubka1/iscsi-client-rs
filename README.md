@@ -257,19 +257,21 @@ TCP, Tokio scheduling and DashMap are covered separately by integration tests.
 Run `bash ci/bench.sh` for a short smoke test with Docker. It creates a
 private 128 MiB TGT disk on a random loopback port and removes it on exit.
 Use `ISCSI_BENCH_FULL=1 bash ci/bench.sh` for the timed client suite
-(about 43 minutes). Both overwrite the first 64 MiB. Never point the
+(about 4 hours 5 minutes). Both overwrite the first 64 MiB. Never point the
 benchmark at an existing disk.
 
 **Actions → Rust → Run workflow** runs the full suite on disposable Linux
 runners. PRs and pushes retain short checks. A manual run cannot publish a
-release. Allow at least 72 minutes plus setup for the plain profiles.
+release. Each request size runs in a separate job. Allow about 2 hours 16 minutes
+plus setup per plain job, including fio. The client and fio use the same
+runner and disk within each job.
 LIO and TrueNAS benchmarks use a private TAP interface with vhost-net.
 LIO retains a separate NIC for package installation. The TrueNAS loopback
 proxy serves integration tests only. The benchmark goes directly to the VM.
 
 Each workload uses one connection, 4, 64 or 256 KiB requests and queue
 depth 1, 8 or 32. Each worker issues its next request after completion.
-Full runs warm up for 5 seconds and measure three 30-second trials, including
+Full runs warm up for 5 seconds and measure three 180-second trials, including
 the time to drain outstanding requests. The summary shows the median of
 each metric across trials. The 64 MiB working set can fit in cache.
 Results measure the whole I/O path and do not establish durable disk speed.
@@ -286,7 +288,7 @@ Results measure the whole I/O path and do not establish durable disk speed.
 
 Open **Summary → Benchmark comparison** for IOPS, MiB/s, p50/p99 latency,
 CPU and allocations per operation. CI retains raw CSV trials in
-`iscsi-bench-<profile>-<sha>` artifacts for 30 days. Comparisons use
+`iscsi-bench-<profile>-<bytes-or-all>-<sha>` artifacts for 30 days. Comparisons use
 the previous successful main run of the same mode. Smoke comparisons
 also require matching operation counts. Shared runner variability makes
 these deltas advisory.

@@ -19,7 +19,7 @@ sudo ip link set "$tap" up
 if [[ $1 == truenas ]]; then
     sudo systemd-run --unit=iscsi-bench-dhcp --collect /usr/sbin/dnsmasq \
         --keep-in-foreground --port=0 --interface="$tap" --bind-interfaces \
-        --dhcp-range=192.0.2.2,192.0.2.2,255.255.255.252,2h \
+        --dhcp-range=192.0.2.2,192.0.2.2,255.255.255.252,5h \
         --dhcp-option=3 --dhcp-option=6 --dhcp-leasefile=/run/iscsi-bench.leases
 fi
 echo 'ISCSI_BENCH_TAP=1' >> "$GITHUB_ENV"

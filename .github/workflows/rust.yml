@@ -123,7 +123,13 @@ jobs:
   benchmark:
     name: TGT I/O benchmark
     runs-on: ubuntu-latest
-    timeout-minutes: 110
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 190 || 110 }}
+    env:
+      ISCSI_BENCH_BYTES: ${{ matrix.bytes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        bytes: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[4096,65536,262144]' || '["all"]') }}
     steps:
       - uses: actions/checkout@v7
       - *cache-cargo
@@ -136,7 +142,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: success() || (failure() && hashFiles('target/iscsi-bench.csv') != '')
         with:
-          name: iscsi-bench-tgt-plain-${{ github.sha }}
+          name: iscsi-bench-tgt-plain-${{ matrix.bytes }}-${{ github.sha }}
           path: target/iscsi-bench.csv
           if-no-files-found: error
           retention-days: 30
@@ -266,19 +272,25 @@ jobs:
   test-lio:
     name: Integration tests (LIO/${{ matrix.mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 210 || 120 }}
+    env:
+      ISCSI_BENCH_BYTES: ${{ matrix.bytes }}
     needs: [build-integration]
     strategy:
       fail-fast: false
       matrix:
+        mode: [plain, crc, erl1]
+        bytes: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[4096,65536,262144]' || '["all"]') }}
         include:
           - mode: plain
             config: tests/configs/lio/plain.yaml
             host_port: 3261
           - mode: chap
+            bytes: all
             config: tests/configs/lio/chap.yaml
             host_port: 3262
           - mode: mutual
+            bytes: all
             config: tests/configs/lio/mutual.yaml
             host_port: 3264
           - mode: crc
@@ -362,7 +374,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: (matrix.mode == 'plain' || matrix.mode == 'crc' || matrix.mode == 'erl1') && (success() || (failure() && hashFiles('target/iscsi-bench.csv') != ''))
         with:
-          name: iscsi-bench-lio-${{ matrix.mode }}-${{ github.sha }}
+          name: iscsi-bench-lio-${{ matrix.mode }}-${{ matrix.bytes }}-${{ github.sha }}
           path: target/iscsi-bench.csv
           if-no-files-found: error
           retention-days: 30
@@ -377,8 +389,14 @@ jobs:
   test-truenas:
     name: Integration tests (TrueNAS/plain)
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 240 || 150 }}
+    env:
+      ISCSI_BENCH_BYTES: ${{ matrix.bytes }}
     needs: [build-integration]
+    strategy:
+      fail-fast: false
+      matrix:
+        bytes: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[4096,65536,262144]' || '["all"]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -455,7 +473,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: success() || (failure() && hashFiles('target/iscsi-bench.csv') != '')
         with:
-          name: iscsi-bench-truenas-plain-${{ github.sha }}
+          name: iscsi-bench-truenas-plain-${{ matrix.bytes }}-${{ github.sha }}
           path: target/iscsi-bench.csv
           if-no-files-found: error
           retention-days: 30

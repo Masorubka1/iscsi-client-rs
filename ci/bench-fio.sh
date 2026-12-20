@@ -45,23 +45,29 @@ block=$(sudo blockdev --getss "$dev")
 [[ $(sudo blockdev --getsize64 "$dev") -ge 67108864 ]]
 mkdir -p target
 results=$(mktemp)
-for bs in 4096 65536 262144; do
+case "${ISCSI_BENCH_BYTES:-all}" in
+  all) sizes=(4096 65536 262144) ;;
+  4096|65536|262144) sizes=("$ISCSI_BENCH_BYTES") ;;
+  *) exit 2 ;;
+esac
+runtime=180
+for bs in "${sizes[@]}"; do
   for depth in 1 8 32; do
     for op in write read; do
       for trial in 1 2 3; do
         ramp=0
         if [[ $trial == 1 ]]; then ramp=5; fi
         sudo fio --name=baseline --filename="$dev" --allow_file_create=0 \
-          --ioengine=libaio --direct=1 --size=64M --time_based --runtime=30 \
+          --ioengine=libaio --direct=1 --size=64M --time_based --runtime="$runtime" \
           --ramp_time="$ramp" --rw="$op" --bs="$bs" --iodepth="$depth" \
           --percentile_list=50:99 --lat_percentiles=1 --output-format=json |
           jq -er --arg profile "$profile" --arg op "$op" --arg block "$block" \
-            --arg bs "$bs" --arg depth "$depth" --arg trial "$trial" '
+            --arg bs "$bs" --arg depth "$depth" --arg trial "$trial" --arg runtime "$runtime" '
             .jobs[0] | select(.error == 0) | .[$op] | select(.total_ios > 0) |
             [$profile,$block,("fio_"+$op),$bs,$depth,.total_ios,.iops,
              (.bw_bytes/1048576),(.lat_ns.percentile["50.000000"]/1000),
              (.lat_ns.percentile["99.000000"]/1000),"","","full",$trial,
-             (.runtime/1000)] | @csv' >> "$results"
+             (.runtime/1000),$runtime] | @csv' >> "$results"
       done
     done
   done
