@@ -4,7 +4,7 @@
 //! Buffer-based compatibility API for iscsi-client-rs.
 
 pub mod read {
-    use crate::{Read10, Read16};
+    use crate::scsi_cdb::{Read10, Read16};
 
     pub fn build_read10(
         cdb: &mut [u8; 16],
@@ -33,7 +33,7 @@ pub mod read {
 }
 
 pub mod write {
-    use crate::{Write10, Write16};
+    use crate::scsi_cdb::{Write10, Write16};
 
     pub fn build_write10(
         cdb: &mut [u8; 16],
@@ -62,7 +62,7 @@ pub mod write {
 }
 
 pub mod test_unit_ready {
-    use crate::TestUnitReady;
+    use crate::scsi_cdb::TestUnitReady;
 
     pub fn build_test_unit_ready(cdb: &mut [u8; 16], control: u8) {
         *cdb = TestUnitReady::new().control(control).build();
@@ -70,7 +70,7 @@ pub mod test_unit_ready {
 }
 
 pub mod xdwrite_read {
-    use crate::XdWriteRead10;
+    use crate::scsi_cdb::XdWriteRead10;
 
     pub fn build_xdwrite_read10(
         cdb: &mut [u8; 16],
@@ -88,8 +88,8 @@ pub mod xdwrite_read {
 }
 
 pub mod read_capacity {
-    pub use crate::responses::read_capacity::*;
-    use crate::{ReadCapacity10, ReadCapacity16};
+    pub use crate::scsi_cdb::responses::read_capacity::*;
+    use crate::scsi_cdb::{ReadCapacity10, ReadCapacity16};
 
     pub fn build_read_capacity10(cdb: &mut [u8; 16], lba: u32, pmi: bool, control: u8) {
         *cdb = ReadCapacity10::new().lba(lba, pmi).control(control).build();
@@ -110,8 +110,8 @@ pub mod read_capacity {
 }
 
 pub mod inquiry {
-    use crate::Inquiry;
-    pub use crate::{VpdPage, responses::inquiry::*};
+    use crate::scsi_cdb::Inquiry;
+    pub use crate::scsi_cdb::{VpdPage, responses::inquiry::*};
     pub const INQUIRY_OPCODE: u8 = Inquiry::OPCODE;
     pub fn fill_inquiry_standard(cdb: &mut [u8; 16], allocation_len: u8, control: u8) {
         *cdb = Inquiry::standard(allocation_len.into())
@@ -153,8 +153,8 @@ pub mod inquiry {
 }
 
 pub mod mod_sense {
-    pub use crate::PageControl;
-    use crate::{ModeSense6, ModeSense10};
+    pub use crate::scsi_cdb::PageControl;
+    use crate::scsi_cdb::{ModeSense6, ModeSense10};
     pub const MODE_SENSE_6: u8 = ModeSense6::OPCODE;
     pub const MODE_SENSE_10: u8 = ModeSense10::OPCODE;
     pub fn fill_mode_sense6(
@@ -226,8 +226,8 @@ pub mod mod_sense {
 }
 
 pub mod report_luns {
-    use crate::ReportLuns;
-    pub use crate::select_report;
+    use crate::scsi_cdb::ReportLuns;
+    pub use crate::scsi_cdb::select_report;
     pub const REPORT_LUNS: u8 = ReportLuns::OPCODE;
     pub fn fill_report_luns(
         cdb: &mut [u8; 16],
@@ -246,7 +246,7 @@ pub mod report_luns {
 }
 
 pub mod request_sense {
-    use crate::RequestSense;
+    use crate::scsi_cdb::RequestSense;
     pub const REQUEST_SENSE: u8 = RequestSense::OPCODE;
     pub fn fill_request_sense(
         cdb: &mut [u8; 16],
