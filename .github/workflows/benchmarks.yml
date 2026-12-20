@@ -1,0 +1,195 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  ISCSI_BENCH_FULL: '1'
+  CARGO_NET_RETRY: 10
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check benchmark and report
+        run: |
+          cargo clippy --locked --bench io --no-deps -- -D warnings
+          python3 -m unittest discover -s ci -p test_bench_summary.py
+      - name: Build release benchmark
+        run: |
+          mkdir -p ci-artifacts
+          cargo bench --locked --offline --bench io --no-run --message-format=json > ci-artifacts/bench.json
+          bin=$(jq -er 'select(.reason=="compiler-artifact" and .target.kind==["bench"] and .target.name=="io" and .executable!=null) | .executable' ci-artifacts/bench.json)
+          cp "$bin" ci-artifacts/iscsi-bench
+      - uses: actions/upload-artifact@v7
+        with:
+          name: io-binary
+          path: ci-artifacts/iscsi-bench
+          if-no-files-found: error
+          retention-days: 1
+
+  measure:
+    name: ${{ matrix.profile }} / ${{ matrix.bytes }} bytes
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [tgt-plain, lio-plain, lio-crc, lio-erl1, truenas-plain]
+        bytes: [4096, 65536, 262144]
+        include:
+          - profile: lio-plain
+            port: 3261
+          - profile: lio-crc
+            port: 3263
+          - profile: lio-erl1
+            port: 3265
+          - profile: truenas-plain
+            port: 3264
+    env:
+      ISCSI_BENCH_PROFILE: ${{ matrix.profile }}
+      ISCSI_BENCH_BYTES: ${{ matrix.bytes }}
+      ISCSI_BENCH_DISPOSABLE_PORT: ${{ matrix.port }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: io-binary
+          path: ci-artifacts
+      - name: Prepare benchmark tools
+        run: |
+          chmod +x ci-artifacts/iscsi-bench
+          sudo apt-get update
+          sudo apt-get install -y open-iscsi fio
+      - name: Run TGT in Docker
+        if: matrix.profile == 'tgt-plain'
+        run: bash ci/bench.sh ./ci-artifacts/iscsi-bench
+
+      - name: Prepare VM and isolated network
+        if: matrix.profile != 'tgt-plain'
+        run: |
+          sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils netcat-openbsd dnsmasq-base acl
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          bash ci/bench-tap.sh "${ISCSI_BENCH_PROFILE%%-*}"
+
+      - name: Cache Ubuntu cloud image
+        if: startsWith(matrix.profile, 'lio-')
+        id: cache-cloud-image
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/ubuntu-24.04-server-cloudimg-amd64.img
+          key: ubuntu-24.04-server-cloudimg-amd64-20260627
+
+      - name: Download Ubuntu cloud image
+        if: startsWith(matrix.profile, 'lio-') && steps.cache-cloud-image.outputs.cache-hit != 'true'
+        run: |
+          curl --fail --location --retry 3 \
+            https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img \
+            --output "${RUNNER_TEMP}/ubuntu-24.04-server-cloudimg-amd64.img"
+
+      - name: Start LIO VM
+        if: startsWith(matrix.profile, 'lio-')
+        timeout-minutes: 10
+        env:
+          LIO_QEMU_ACCEL: kvm
+        run: |
+          bash ci/lio/start-qemu.sh \
+            "${RUNNER_TEMP}/ubuntu-24.04-server-cloudimg-amd64.img" \
+            "${ISCSI_BENCH_PROFILE#lio-}" \
+            "$ISCSI_BENCH_DISPOSABLE_PORT"
+
+      - name: Cache TrueNAS ISO
+        if: matrix.profile == 'truenas-plain'
+        id: cache-truenas-iso
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/TrueNAS-SCALE-25.10.4.iso
+          key: truenas-scale-25.10.4-20260628
+
+      - name: Download TrueNAS ISO
+        if: matrix.profile == 'truenas-plain' && steps.cache-truenas-iso.outputs.cache-hit != 'true'
+        run: |
+          curl --fail --location --retry 3 \
+            https://download.truenas.com/TrueNAS-SCALE-Goldeye/25.10.4/TrueNAS-SCALE-25.10.4.iso \
+            --output "${RUNNER_TEMP}/TrueNAS-SCALE-25.10.4.iso"
+
+      - name: Start TrueNAS VM
+        if: matrix.profile == 'truenas-plain'
+        timeout-minutes: 35
+        env:
+          TRUENAS_QEMU_ACCEL: kvm
+        run: |
+          bash ci/truenas/start-qemu.sh \
+            "${RUNNER_TEMP}/TrueNAS-SCALE-25.10.4.iso" \
+            "$ISCSI_BENCH_DISPOSABLE_PORT"
+
+      - name: Measure VM I/O
+        if: matrix.profile != 'tgt-plain'
+        run: |
+          ip route get 192.0.2.2 | grep -qw iscsi-bench0
+          nc -z -w 5 192.0.2.2 3260
+          ./ci-artifacts/iscsi-bench
+          if [[ $ISCSI_BENCH_PROFILE == *-plain ]]; then
+            bash ci/bench-fio.sh
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: success() || (failure() && hashFiles('target/iscsi-bench.csv') != '')
+        with:
+          name: iscsi-bench-${{ matrix.profile }}-${{ matrix.bytes }}-${{ github.sha }}
+          path: target/iscsi-bench.csv
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Stop VM
+        if: always() && matrix.profile != 'tgt-plain'
+        run: bash "ci/${ISCSI_BENCH_PROFILE%%-*}/stop-qemu.sh"
+      - name: Remove isolated benchmark network
+        if: always() && env.ISCSI_BENCH_TAP == '1'
+        run: bash ci/bench-tap.sh stop
+
+  bench-summary:
+    name: Benchmark comparison
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: iscsi-bench-*
+          path: current
+
+      - name: Find previous successful main run
+        id: base
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/benchmarks.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=30" \
+            | jq -r --argjson n "$GITHUB_RUN_NUMBER" '
+                .workflow_runs | map(select(.run_number < $n)) | max_by(.run_number)
+                | select(. != null) | "id=\(.id)"' >> "$GITHUB_OUTPUT"
+
+      - name: Download main benchmarks
+        if: steps.base.outputs.id
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.base.outputs.id }}
+          pattern: iscsi-bench-*
+          path: baseline
+
+      - name: Compare I/O results
+        env:
+          BASE_LINK: "[main run ${{ steps.base.outputs.id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ steps.base.outputs.id }})"
+        run: python3 ci/bench_summary.py >> "$GITHUB_STEP_SUMMARY"
