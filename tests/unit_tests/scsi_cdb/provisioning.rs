@@ -2,7 +2,7 @@
 // Copyright (C) 2012-2025 Andrei Maltsev
 
 use anyhow::Result;
-use scsi_cdb::{Unmap, WriteSame10, WriteSame16};
+use iscsi_client_rs::scsi_cdb::{Unmap, WriteSame10, WriteSame16};
 
 #[test]
 fn write_same_encodes_the_destination_count() -> Result<()> {

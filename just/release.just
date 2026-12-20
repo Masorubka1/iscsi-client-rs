@@ -1,6 +1,6 @@
-# Verify both archives locally. Cargo needs index access for workspace dependencies.
+# Verify the standalone client archive, including the SCSI module.
 package-check:
-	cargo package --workspace --locked --allow-dirty
+	cargo package -p iscsi-client-rs --locked --allow-dirty
 
 # Release notes are generated from Conventional Commit messages via git-cliff.
 

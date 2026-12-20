@@ -4,6 +4,12 @@
 #![allow(clippy::all)]
 
 mod unit_tests {
+    mod scsi_cdb {
+        mod commands;
+        mod inquiry;
+        mod provisioning;
+    }
+
     use std::fs;
 
     use anyhow::Result;

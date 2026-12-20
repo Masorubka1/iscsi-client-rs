@@ -90,8 +90,8 @@ jobs:
       - *cache-cargo
       - *fetch-cargo
 
-      - name: Test SCSI commands and parsers
-        run: cargo test --locked --offline -p scsi-cdb
+      - name: Test SCSI documentation examples
+        run: cargo test --locked --offline --doc scsi_cdb
 
       - name: Run tests
         # internal_tests loads integration tests that require a live target.
@@ -174,9 +174,8 @@ jobs:
       - *cache-cargo
       - *fetch-cargo
 
-      # Offline verification fails to resolve the checksum of the local scsi-cdb archive.
-      - name: Verify workspace packages
-        run: cargo package --workspace --locked
+      - name: Verify standalone release archive
+        run: cargo package --locked --offline -p iscsi-client-rs
 
       - name: Build integration test binary
         run: |
@@ -488,23 +487,7 @@ jobs:
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          # Publish the path dependency first on its initial release only.
-          CDB_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' scsi-cdb/Cargo.toml | head -1)
-          test -n "$CDB_VERSION"
-          index="$RUNNER_TEMP/scsi-cdb.index"
-          status=$(curl -sS --retry 3 -o "$index" -w '%{http_code}' \
-            https://index.crates.io/sc/si/scsi-cdb)
-          case "$status" in
-            200)
-              if jq -se --arg v "$CDB_VERSION" 'any(.[]; .vers == $v)' "$index" >/dev/null; then
-                cargo publish --locked -p iscsi-client-rs
-                exit 0
-              fi ;;
-            404) ;;
-            *) echo "Cannot check scsi-cdb version (HTTP $status)" >&2; exit 1 ;;
-          esac
-          cargo publish --workspace --locked
+        run: cargo publish --locked -p iscsi-client-rs
 
   release_notes:
     name: Generate release notes

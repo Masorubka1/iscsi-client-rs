@@ -12,7 +12,7 @@ pub mod cfg;
 /// Manages client connections, sessions, and the session pool.
 pub mod client;
 /// Typed SCSI commands and response parsers.
-pub use scsi_cdb;
+pub mod scsi_cdb;
 /// Original buffer-based SCSI API.
 pub use scsi_cdb::compat as control_block;
 #[cfg(test)]
