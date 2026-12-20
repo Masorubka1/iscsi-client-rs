@@ -260,10 +260,16 @@ to a disposable 128 MiB disk and removes the container on exit.
 
 The suite warms up each case and measures sequential WRITE and READ at
 4, 64 and 256 KiB with 1, 8 and 32 requests in flight on one connection.
-Each worker submits its next request after completion. Throughput includes
-pattern generation and read verification. Per-request latency ends before
-verification. CI retains `target/iscsi-bench.csv` for 30 days with IOPS,
-MiB/s and p50/p99 in microseconds. Compare runs on similar hosts.
+Each worker submits its next request after completion. The suite prepares a reproducible
+pseudorandom buffer before timing. Throughput includes copying the write
+payload and verifying reads. Per-request latency ends before verification.
+
+CI also measures LIO (plain, CRC, ERL1) and TrueNAS (plain) after integration
+tests on disposable VMs. The benchmark overwrites up to the first 64 MiB.
+Never point it at a disk with data you need. CI keeps a separate
+`iscsi-bench-<profile>-<sha>` artifact for each profile for 30 days.
+Each CSV records the profile, logical block size, IOPS, MiB/s and p50/p99
+in microseconds. Compare runs on similar hosts.
 
 ### Parser fuzzing
 
