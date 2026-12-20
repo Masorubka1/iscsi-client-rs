@@ -271,6 +271,13 @@ Never point it at a disk with data you need. CI keeps a separate
 Each CSV records the profile, logical block size, IOPS, MiB/s and p50/p99
 in microseconds. Compare runs on similar hosts.
 
+Open the workflow run's **Summary → Benchmark comparison** to compare targets.
+Expand the throughput and latency tables below IOPS. Percentages show the
+change from the previous successful push to `main` for the same profile,
+request size, queue depth, operation, logical block size and operation count.
+Lower latency is better. Missing or expired baseline data leaves absolute
+values only. Shared runner variability makes these comparisons advisory.
+
 ### Parser fuzzing
 
 ```bash

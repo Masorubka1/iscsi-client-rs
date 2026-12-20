@@ -423,6 +423,52 @@ jobs:
         if: always()
         run: bash ci/truenas/stop-qemu.sh
 
+  bench-summary:
+    name: Benchmark comparison
+    needs: [benchmark, test-lio, test-truenas]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: iscsi-bench-*
+          path: current
+
+      - name: Find previous successful main push
+        id: base
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust.yml/runs?branch=main&event=push&status=success&per_page=30" \
+            | jq -r --argjson n "$GITHUB_RUN_NUMBER" '
+                .workflow_runs | map(select(.run_number < $n)) | max_by(.run_number)
+                | select(. != null) | "id=\(.id)"' >> "$GITHUB_OUTPUT"
+
+      - name: Download main benchmarks
+        if: steps.base.outputs.id
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.base.outputs.id }}
+          pattern: iscsi-bench-*
+          path: baseline
+
+      - name: Test benchmark report
+        run: python3 -m unittest discover -s ci -p test_bench_summary.py
+
+      - name: Compare I/O results
+        env:
+          BASE_LINK: "[main run ${{ steps.base.outputs.id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ steps.base.outputs.id }})"
+        run: python3 ci/bench_summary.py >> "$GITHUB_STEP_SUMMARY"
+
   lint:
     name: Lint (clippy + rustfmt)
     runs-on: ubuntu-latest
