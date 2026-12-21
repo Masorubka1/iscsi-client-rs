@@ -39,7 +39,7 @@ anyhow = "1.0.103"
 thiserror = "2.0.18"
 hex = "0.4.3"
 bitflags = "2.13.0"
-base64 = "0.22.1"
+base64 = "0.23.1"
 ctutils = "0.4.5"
 md-5 = "0.11.0"
 serde-saphyr = { version = "2.1.1", default-features = false, features = ["deserialize"] }
