@@ -5,19 +5,22 @@
 
 use std::sync::{Arc, atomic::AtomicU32};
 
-use anyhow::{Context, Result, bail, ensure};
-use dashmap::mapref::entry::Entry;
+use anyhow::{Context, Result, ensure};
 
 use super::{Connection, Session};
 use crate::{
     client::connection::ClientConnection,
-    models::{identifiers::Cid, logout::common::LogoutReason},
+    models::{
+        identifiers::{Cid, IttGen},
+        logout::common::LogoutReason,
+    },
     state_machine::{
         common::StateMachineCtx, login::common::LoginCtx, logout_states::LogoutCtx,
     },
 };
 
 impl Session {
+    /// Log `conn` in to this session under `cid` and publish it.
     pub(in crate::client) async fn attach(
         self: &Arc<Self>,
         cid: Cid,
@@ -41,8 +44,11 @@ impl Session {
     }
 
     pub(super) fn remove_connection(&self, conn: &Arc<Connection>) {
-        self.conns
-            .remove_if(&conn.cid, |_, current| Arc::ptr_eq(current, conn));
+        if let Some(entry) = self.conns.get(&conn.cid)
+            && Arc::ptr_eq(entry.value(), conn)
+        {
+            entry.remove();
+        }
     }
 
     pub(in crate::client) async fn logout(
@@ -54,11 +60,8 @@ impl Session {
         profiling::function_scope!();
         let conn = match reason {
             LogoutReason::CloseSession => {
-                let Some(conn) = self
-                    .conns
-                    .iter()
-                    .map(|c| c.value().clone())
-                    .min_by_key(|c| c.cid)
+                let Some(conn) =
+                    self.conns.front().map(|entry| Arc::clone(entry.value()))
                 else {
                     return Ok(());
                 };
@@ -66,11 +69,8 @@ impl Session {
             },
             _ => self.connection(cid.context("logout requires a CID")?)?,
         };
-        let mut ctx = LogoutCtx::from_execute_env(
-            self.execute_env(&conn),
-            conn.cid,
-            reason.clone(),
-        );
+        let mut ctx =
+            LogoutCtx::from_execute_env(self.execute_env(&conn), conn.cid, reason);
         ctx.execute(&conn.conn.stop_writes)
             .await
             .with_context(|| format!("logout ({reason:?}) failed"))?;
@@ -92,19 +92,45 @@ impl Session {
             self.erl1 == conn.erl1(),
             "ErrorRecoveryLevel differs within session"
         );
-        match self.conns.entry(cid) {
-            Entry::Occupied(_) => bail!("CID={cid} already exists in TSIH={}", self.tsih),
-            Entry::Vacant(entry) => {
-                let exp_stat_sn = Arc::new(AtomicU32::new(stat_sn.wrapping_add(1)));
-                conn.track_status(&exp_stat_sn);
-                conn.bind_session(Arc::downgrade(self), cid);
-                entry.insert(Arc::new(Connection {
-                    cid,
-                    conn,
-                    exp_stat_sn,
-                }));
-            },
-        }
+        let candidate = Arc::new(Connection {
+            cid,
+            conn,
+            cmd_sn: self.cmd_sn.clone(),
+            exp_stat_sn: Arc::new(AtomicU32::new(stat_sn.wrapping_add(1))),
+            itt_gen: Arc::new(IttGen::lease(self.itt_gen.clone())),
+        });
+        ensure!(
+            self.publish_connection(candidate, |candidate| {
+                candidate.conn.track_status(&candidate.exp_stat_sn);
+                candidate.conn.bind_session(self, cid);
+            }),
+            "CID={cid} already exists in TSIH={}",
+            self.tsih
+        );
         Ok(())
+    }
+
+    /// All publishers, including recovery rollback, reserve the CID before
+    /// checking vacancy. No partially bound socket is visible to readers.
+    pub(super) fn publish_connection(
+        self: &Arc<Self>,
+        candidate: Arc<Connection>,
+        prepare: impl FnOnce(&Connection),
+    ) -> bool {
+        let cid = candidate.cid;
+        let reservation = self.attaching.get_or_insert(cid, Arc::clone(&candidate));
+        if !Arc::ptr_eq(reservation.value(), &candidate) {
+            // Another publisher holds the reservation for this CID.
+            return false;
+        }
+        let published = if self.conns.contains_key(&cid) {
+            false
+        } else {
+            prepare(&candidate);
+            let entry = self.conns.get_or_insert(cid, Arc::clone(&candidate));
+            Arc::ptr_eq(entry.value(), &candidate)
+        };
+        reservation.remove();
+        published
     }
 }

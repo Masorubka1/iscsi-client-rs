@@ -44,6 +44,24 @@ pub struct RejectPdu {
 }
 
 impl RejectPdu {
+    /// The data segment starts with the rejected BHS and can include more
+    /// bytes. Only the fixed header is needed to identify the original task.
+    pub(crate) fn original(data: &[u8]) -> Result<RejectedRequest> {
+        use crate::models::parse::Pdu;
+        let mut header = *data
+            .first_chunk::<HEADER_LEN>()
+            .ok_or_else(|| anyhow::anyhow!("truncated Reject"))?;
+        let original = Pdu::from_bhs_bytes(&mut header)?;
+        Ok(RejectedRequest {
+            opcode: original.get_opcode()?.opcode,
+            itt: original.get_initiator_task_tag(),
+            cmd_sn: match original {
+                Pdu::ScsiCommandRequest(command) => Some(command.cmd_sn.get()),
+                _ => None,
+            },
+        })
+    }
+
     /// Serializes the BHS into a byte buffer.
     pub fn to_bhs_bytes(&self, buf: &mut [u8]) -> Result<()> {
         if buf.len() != HEADER_LEN {
@@ -135,3 +153,9 @@ impl BasicHeaderSegment for RejectPdu {
 }
 
 impl ZeroCopyType for RejectPdu {}
+
+pub(crate) struct RejectedRequest {
+    pub opcode: Opcode,
+    pub itt: Itt,
+    pub cmd_sn: Option<u32>,
+}

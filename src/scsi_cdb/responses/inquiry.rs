@@ -2,6 +2,91 @@
 // Copyright (C) 2012-2025 Andrei Maltsev
 
 use anyhow::{Result, bail};
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, TryFromBytes, byteorder::big_endian::U16,
+};
+
+use crate::scsi_cdb::VpdPage;
+
+bitflags::bitflags! {
+    struct PeripheralFlags: u8 {
+        const QUALIFIER = 0b1110_0000;
+        const DEVICE_TYPE = 0b0001_1111;
+    }
+
+    struct InquiryFlags: u8 {
+        const REMOVABLE_MEDIA = 1 << 7;
+    }
+
+    struct ResponseFlags: u8 {
+        const FORMAT = 0x0f;
+    }
+
+    struct ProtocolFlags: u8 {
+        const CODE_SET = 0x0f;
+    }
+
+    struct DesignatorFlags: u8 {
+        const PROTOCOL_ID_VALID = 1 << 7;
+        const ASSOCIATION = 0b0011_0000;
+        const TYPE = 0x0f;
+    }
+}
+
+/// Extract the bit field selected by `mask`, shifted down to bit 0.
+const fn field(byte: u8, mask: u8) -> u8 {
+    (byte & mask) >> mask.trailing_zeros()
+}
+
+/// Identifier encoding in a Device Identification VPD descriptor.
+#[repr(u8)]
+#[derive(Debug, TryFromBytes)]
+pub enum CodeSet {
+    Binary = 1,
+    Ascii = 2,
+    Utf8 = 3,
+}
+
+impl CodeSet {
+    fn decode(code: u8, data: &[u8]) -> String {
+        match Self::try_read_from_bytes(&[code]) {
+            Ok(Self::Ascii) => trim_ascii(data),
+            Ok(Self::Utf8) => String::from_utf8_lossy(data).trim().to_string(),
+            Ok(Self::Binary) | Err(_) => hex_bytes(data),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct StandardHeader {
+    peripheral: u8,
+    flags: u8,
+    version: u8,
+    format: u8,
+    additional_length: u8,
+    reserved: [u8; 3],
+    vendor: [u8; 8],
+    product: [u8; 16],
+    revision: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct VpdHeader {
+    peripheral: u8,
+    page: u8,
+    length: U16,
+}
+
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct DesignatorHeader {
+    protocol: u8,
+    flags: u8,
+    reserved: u8,
+    length: u8,
+}
 
 /// Standard INQUIRY response data structure
 ///
@@ -32,92 +117,101 @@ pub struct InquiryStandard {
     pub product_rev: String,
 }
 
+/// Peripheral device types recognized by the standard INQUIRY decoder.
+#[repr(u8)]
+#[derive(Debug, TryFromBytes)]
+pub enum PeripheralDeviceType {
+    DirectAccess = 0x00,
+    SequentialAccess = 0x01,
+    Printer = 0x02,
+    Processor = 0x03,
+    Worm = 0x04,
+    CdDvd = 0x05,
+    Scanner = 0x06,
+    OpticalMemory = 0x07,
+    MediumChanger = 0x08,
+    Communications = 0x09,
+    StorageArrayController = 0x0C,
+    EnclosureServices = 0x0D,
+    ReducedBlock = 0x0E,
+    OpticalCard = 0x0F,
+    ObjectStorage = 0x11,
+    Automation = 0x12,
+}
+
 impl InquiryStandard {
     pub fn device_type_str(&self) -> &'static str {
-        match self.device_type {
-            0x00 => "Direct-access block (disk)",
-            0x01 => "Sequential-access (tape)",
-            0x02 => "Printer (obsolete)",
-            0x03 => "Processor",
-            0x04 => "WORM",
-            0x05 => "CD/DVD",
-            0x06 => "Scanner (obsolete)",
-            0x07 => "Optical memory",
-            0x08 => "Medium changer",
-            0x09 => "Communications",
-            0x0C => "Storage array controller",
-            0x0D => "Enclosure services",
-            0x0E => "RBC",
-            0x0F => "Optical card",
-            0x11 => "Object-based storage",
-            0x12 => "Automation/Drive Interface",
-            _ => "Unknown/Reserved",
+        use PeripheralDeviceType::*;
+        match PeripheralDeviceType::try_read_from_bytes(&[self.device_type]) {
+            Ok(DirectAccess) => "Direct-access block (disk)",
+            Ok(SequentialAccess) => "Sequential-access (tape)",
+            Ok(Printer) => "Printer (obsolete)",
+            Ok(Processor) => "Processor",
+            Ok(Worm) => "WORM",
+            Ok(CdDvd) => "CD/DVD",
+            Ok(Scanner) => "Scanner (obsolete)",
+            Ok(OpticalMemory) => "Optical memory",
+            Ok(MediumChanger) => "Medium changer",
+            Ok(Communications) => "Communications",
+            Ok(StorageArrayController) => "Storage array controller",
+            Ok(EnclosureServices) => "Enclosure services",
+            Ok(ReducedBlock) => "RBC",
+            Ok(OpticalCard) => "Optical card",
+            Ok(ObjectStorage) => "Object-based storage",
+            Ok(Automation) => "Automation/Drive Interface",
+            Err(_) => "Unknown/Reserved",
         }
     }
 }
 
 /// Parse a Standard INQUIRY (EVPD=0) response (minimum 36 bytes).
 pub fn parse_inquiry_standard(buf: &[u8]) -> Result<InquiryStandard> {
-    if buf.len() < 36 {
-        bail!("INQUIRY buffer too short: {}", buf.len());
-    }
-    let b0 = buf[0];
-    let b1 = buf[1];
-    let b3 = buf[3];
+    let (header, _) = StandardHeader::ref_from_prefix(buf)
+        .map_err(|_| anyhow::anyhow!("INQUIRY buffer too short: {}", buf.len()))?;
 
-    let peripheral_qualifier = (b0 >> 5) & 0x07;
-    let device_type = b0 & 0x1F;
-    let rmb = (b1 & 0x80) != 0;
-    let version = buf[2];
-    let response_data_format = b3 & 0x0F;
-    let additional_length = buf[4];
-
+    let flags = InquiryFlags::from_bits_retain(header.flags);
     Ok(InquiryStandard {
-        peripheral_qualifier,
-        device_type,
-        rmb,
-        version,
-        response_data_format,
-        additional_length,
-        vendor_id: trim_ascii(&buf[8..16]),
-        product_id: trim_ascii(&buf[16..32]),
-        product_rev: trim_ascii(&buf[32..36]),
+        peripheral_qualifier: field(header.peripheral, PeripheralFlags::QUALIFIER.bits()),
+        device_type: field(header.peripheral, PeripheralFlags::DEVICE_TYPE.bits()),
+        rmb: flags.contains(InquiryFlags::REMOVABLE_MEDIA),
+        version: header.version,
+        response_data_format: field(header.format, ResponseFlags::FORMAT.bits()),
+        additional_length: header.additional_length,
+        vendor_id: trim_ascii(&header.vendor),
+        product_id: trim_ascii(&header.product),
+        product_rev: trim_ascii(&header.revision),
     })
 }
 
-/// Generic VPD header view: returns (page_code, payload)
-fn vpd_payload(buf: &[u8]) -> Result<(u8, &[u8])> {
-    if buf.len() < 4 {
-        bail!("VPD buffer too short: {}", buf.len());
-    }
-    // byte0: PQ/DT (ignored here), byte1: page code, byte2..3: page length (BE)
-    let page_code = buf[1];
-    let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-    if buf.len() < 4 + len {
+fn vpd_payload(buf: &[u8], expected: VpdPage) -> Result<&[u8]> {
+    let (header, payload) = VpdHeader::ref_from_prefix(buf)
+        .map_err(|_| anyhow::anyhow!("VPD buffer too short: {}", buf.len()))?;
+    if header.page != u8::from(expected) {
         bail!(
-            "VPD truncated: header says {} bytes, have {}",
-            len,
-            buf.len().saturating_sub(4)
+            "expected VPD page 0x{:02X}, got 0x{:02X}",
+            u8::from(expected),
+            header.page
         );
     }
-    Ok((page_code, &buf[4..4 + len]))
+    let len = usize::from(header.length.get());
+    payload.get(..len).ok_or_else(|| {
+        anyhow::anyhow!(
+            "VPD truncated: header says {} bytes, have {}",
+            len,
+            payload.len()
+        )
+    })
 }
 
 /// VPD 0x00 — Supported VPD Pages
 pub fn parse_vpd_supported_pages(buf: &[u8]) -> Result<Vec<u8>> {
-    let (pc, payload) = vpd_payload(buf)?;
-    if pc != 0x00 {
-        bail!("expected VPD page 0x00, got 0x{:02X}", pc);
-    }
+    let payload = vpd_payload(buf, VpdPage::SupportedPages)?;
     Ok(payload.to_vec()) // each byte is a page code
 }
 
 /// VPD 0x80 — Unit Serial Number (ASCII, space-padded)
 pub fn parse_vpd_unit_serial(buf: &[u8]) -> Result<String> {
-    let (pc, payload) = vpd_payload(buf)?;
-    if pc != 0x80 {
-        bail!("expected VPD page 0x80, got 0x{:02X}", pc);
-    }
+    let payload = vpd_payload(buf, VpdPage::UnitSerial)?;
     Ok(trim_ascii(payload))
 }
 
@@ -126,7 +220,7 @@ pub fn parse_vpd_unit_serial(buf: &[u8]) -> Result<String> {
 /// We parse a list of Identification Descriptors with minimal fields:
 /// - code_set (low 4 bits of byte0)
 /// - piv (byte1 bit7)
-/// - association (byte1 bits6..4)
+/// - association (byte1 bits5..4)
 /// - id_type (byte1 low 4 bits)
 /// - identifier (as String: ASCII/UTF-8 decoded; otherwise hex)
 ///
@@ -152,44 +246,24 @@ pub struct DeviceIdDescriptor {
 }
 
 pub fn parse_vpd_device_id(buf: &[u8]) -> Result<Vec<DeviceIdDescriptor>> {
-    let (pc, p) = vpd_payload(buf)?;
-    if pc != 0x83 {
-        bail!("expected VPD page 0x83, got 0x{:02X}", pc);
-    }
+    let mut payload = vpd_payload(buf, VpdPage::DeviceId)?;
     let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 4 <= p.len() {
-        let b0 = p[off];
-        let b1 = p[off + 1];
-        let len = u16::from_be_bytes([p[off + 2], p[off + 3]]) as usize;
-        let start = off + 4;
-        let end = start.saturating_add(len);
-        if end > p.len() {
-            // Stop on truncated descriptor (be permissive)
+    while let Ok((header, rest)) = DesignatorHeader::ref_from_prefix(payload) {
+        let Some((id, remaining)) = rest.split_at_checked(usize::from(header.length))
+        else {
+            // Keep complete descriptors when the final descriptor is truncated.
             break;
-        }
-
-        let code_set = b0 & 0x0F;
-        let piv = (b1 & 0x80) != 0;
-        let association = (b1 >> 4) & 0x03;
-        let id_type = b1 & 0x0F;
-        let id_bytes = &p[start..end];
-
-        let identifier = match code_set {
-            0x02 => trim_ascii(id_bytes), // ASCII
-            0x03 => String::from_utf8_lossy(id_bytes).trim().to_string(), // UTF-8
-            _ => hex_bytes(id_bytes),
         };
-
+        let code_set = field(header.protocol, ProtocolFlags::CODE_SET.bits());
+        let flags = DesignatorFlags::from_bits_retain(header.flags);
         out.push(DeviceIdDescriptor {
             code_set,
-            piv,
-            association,
-            id_type,
-            identifier,
+            piv: flags.contains(DesignatorFlags::PROTOCOL_ID_VALID),
+            association: field(header.flags, DesignatorFlags::ASSOCIATION.bits()),
+            id_type: field(header.flags, DesignatorFlags::TYPE.bits()),
+            identifier: CodeSet::decode(code_set, id),
         });
-
-        off = end;
+        payload = remaining;
     }
     Ok(out)
 }

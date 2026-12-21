@@ -68,6 +68,29 @@ def cell(row, base, metric):
     return result
 
 
+def compare_fio(samples):
+    pairs = []
+    for (op, size, depth, profile), client in sorted(samples.items()):
+        if op not in ("read", "write"):
+            continue
+        fio = samples.get(("fio_" + op, size, depth, profile))
+        if not fio or any(client.get(k) != fio.get(k) for k in ("block_bytes", "trial_seconds", "mode")):
+            continue
+        reference = float(fio["mib_s"])
+        if reference <= 0:
+            continue
+        rate = float(client["mib_s"])
+        pairs.append(
+            f"| {profile} | {op.upper()} | {size // 1024} | {depth} | {rate:,.2f} | "
+            f"{reference:,.2f} | {(rate / reference - 1) * 100:+.1f}% |"
+        )
+    if pairs:
+        print("### Client vs fio on the same runner\n")
+        print("| Target | Operation | KiB | QD | Client MiB/s | fio MiB/s | Client vs fio |")
+        print("|---|---|---:|---:|---:|---:|---:|")
+        print(*pairs, sep="\n", end="\n\n")
+
+
 def render(current, baseline, link):
     print("## iSCSI benchmark")
     if not current:
@@ -84,6 +107,7 @@ def render(current, baseline, link):
     else:
         print("No compatible main baseline available. Showing absolute values.")
     print("Higher IOPS and MiB/s are better. Lower latency is better. — means missing data.\n")
+    compare_fio(current)
     cases = sorted({key[:3] for key in current})
     for metric, title in METRICS.items():
         if metric == "iops":

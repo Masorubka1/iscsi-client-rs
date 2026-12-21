@@ -6,7 +6,6 @@
 use std::{marker::PhantomData, sync::Arc};
 
 use anyhow::{Context, Result};
-use rand::RngExt;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -63,14 +62,6 @@ pub struct DiscoveryCtx<'a> {
 
 impl<'a> DiscoveryCtx<'a> {
     pub fn new(cfg: Config, cancel: CancellationToken) -> Self {
-        let isid = {
-            let mut rng = rand::rng();
-            let mut buf = [0u8; 6];
-            rng.fill(&mut buf);
-            buf[0] = (buf[0] & 0x3F) | 0x40;
-            buf
-        };
-
         Self {
             conn: None,
             cfg,
@@ -80,7 +71,7 @@ impl<'a> DiscoveryCtx<'a> {
             cmd_sn: 0,
             exp_stat_sn: 0,
             buf: [0u8; HEADER_LEN],
-            isid: Isid::new(isid),
+            isid: Isid::for_discovery(),
             state: Some(DiscoveryStates::Connect(Connect)),
             _lt: PhantomData,
         }
@@ -297,7 +288,7 @@ impl StateMachine<DiscoveryCtx<'_>, DiscoveryStep> for Logout {
 
         let builder = PduRequest::<LogoutRequest>::new_request(ctx.buf, &conn.cfg);
 
-        io.logout(conn, ctx.itt, builder).await?;
+        io.logout(conn, ctx.itt, builder, None).await?;
 
         match io.recv::<LogoutResponse>().await {
             Ok(_) => debug!("Discovery logout complete"),

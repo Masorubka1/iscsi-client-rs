@@ -65,7 +65,9 @@ mod unit_tests {
     pub mod test_read_capacity;
     pub mod test_ready_to_transfer;
     pub mod test_reject;
+    pub mod test_snack;
     pub mod test_task_management;
     pub mod test_text;
+    pub mod test_wire_codes;
     pub mod test_write;
 }

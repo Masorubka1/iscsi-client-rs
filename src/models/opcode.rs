@@ -19,7 +19,7 @@
 //!
 //! The utilities below allow you to
 //!
-//! * split the raw byte into a pair `(IfFlags, Opcode)` (`TryFrom<u8>`)
+//! * split the raw byte into a pair `(bool, Opcode)` (`TryFrom<u8>`)
 //! * merge a pair back into the raw byte (`From<&BhsOpcode> for u8`).
 
 use core::fmt;
@@ -28,14 +28,16 @@ use std::convert::TryFrom;
 use thiserror::Error;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-/// Mask that selects the lower 6 bits (**OPCODE**) from the first BHS byte.
-const OPCODE_MASK: u8 = 0b0011_1111;
-/// Mask that selects the upper 1 bits (**I**) from the first BHS byte.
-const I_MASK: u8 = 0b0100_0000;
+bitflags::bitflags! {
+    struct OpcodeFlags: u8 {
+        const OPCODE = 0b0011_1111;
+        const IMMEDIATE = 1 << 6;
+    }
+}
 
 /// All op-codes defined by RFC 3720 & RFC 7143 (§ 9.1).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(zerocopy::TryFromBytes, Debug, Default, Clone, PartialEq, Eq)]
 pub enum Opcode {
     #[default]
     NopOut = 0x00,
@@ -61,27 +63,7 @@ pub enum Opcode {
 impl Opcode {
     #[inline]
     pub fn from_u6(v: u8) -> Option<Self> {
-        Some(match v {
-            0x00 => Self::NopOut,
-            0x01 => Self::ScsiCommandReq,
-            0x02 => Self::ScsiTaskMgmtReq,
-            0x03 => Self::LoginReq,
-            0x04 => Self::TextReq,
-            0x05 => Self::ScsiDataOut,
-            0x06 => Self::LogoutReq,
-            0x10 => Self::SnackReq,
-            0x20 => Self::NopIn,
-            0x21 => Self::ScsiCommandResp,
-            0x22 => Self::ScsiTaskMgmtResp,
-            0x23 => Self::LoginResp,
-            0x24 => Self::TextResp,
-            0x25 => Self::ScsiDataIn,
-            0x26 => Self::LogoutResp,
-            0x31 => Self::ReadyToTransfer,
-            0x32 => Self::AsyncMessage,
-            0x3F => Self::Reject,
-            _ => return None,
-        })
+        <Self as zerocopy::TryFromBytes>::try_read_from_bytes(&[v]).ok()
     }
 }
 
@@ -101,12 +83,19 @@ pub struct BhsOpcode {
     pub opcode: Opcode,
 }
 
+impl BhsOpcode {
+    pub(crate) fn from_header(bytes: &[u8]) -> anyhow::Result<Self> {
+        Self::try_from(*bytes.first().ok_or_else(|| anyhow::anyhow!("empty BHS"))?)
+    }
+}
+
 impl TryFrom<u8> for BhsOpcode {
     type Error = anyhow::Error;
 
     fn try_from(byte: u8) -> Result<Self, Self::Error> {
-        let flags = (byte & I_MASK) != 0;
-        let code = byte & OPCODE_MASK;
+        let raw = RawBhsOpcode::from_raw(byte);
+        let flags = raw.i();
+        let code = raw.opcode_raw();
         let opcode = Opcode::from_u6(code).ok_or(UnknownOpcode(code))?;
         Ok(Self { flags, opcode })
     }
@@ -114,11 +103,9 @@ impl TryFrom<u8> for BhsOpcode {
 
 impl From<&BhsOpcode> for u8 {
     fn from(b: &BhsOpcode) -> u8 {
-        let mut raw = b.opcode.clone() as u8;
-        if b.flags {
-            raw |= I_MASK;
-        }
-        raw
+        let mut raw = OpcodeFlags::from_bits_retain(b.opcode.clone() as u8);
+        raw.set(OpcodeFlags::IMMEDIATE, b.flags);
+        raw.bits()
     }
 }
 
@@ -142,23 +129,23 @@ impl RawBhsOpcode {
     // Flags
     #[inline]
     pub const fn i(&self) -> bool {
-        (self.0 & I_MASK) != 0
+        OpcodeFlags::from_bits_retain(self.0).contains(OpcodeFlags::IMMEDIATE)
     }
 
     #[inline]
     pub fn set_i(&mut self) {
-        self.0 |= I_MASK
+        self.0 |= OpcodeFlags::IMMEDIATE.bits()
     }
 
     // Opcode (lower 6 bits)
     #[inline]
     pub const fn opcode_raw(&self) -> u8 {
-        self.0 & OPCODE_MASK
+        self.0 & OpcodeFlags::OPCODE.bits()
     }
 
     #[inline]
     pub fn set_opcode_raw(&mut self, v: u8) {
-        self.0 = (self.0 & !OPCODE_MASK) | (v & OPCODE_MASK)
+        self.0 = (self.0 & !OpcodeFlags::OPCODE.bits()) | (v & OpcodeFlags::OPCODE.bits())
     }
 
     #[inline]

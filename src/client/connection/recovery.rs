@@ -5,33 +5,32 @@
 //! Receipt and acknowledgement differ when a READ is still missing data.
 
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU32, Ordering},
+    Arc,
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::ClientConnection;
 use crate::{
     cfg::enums::Digest,
     client::transport::IncomingPdu,
     models::{
-        common::{BasicHeaderSegment, HEADER_LEN},
+        async_message::AsyncEvent,
+        common::HEADER_LEN,
         data_fromat::PduRequest,
-        identifiers::{Cid, Itt},
+        identifiers::Itt,
         logout::common::LogoutReason,
         nop::request::{NopOutRequest, NopOutRequestBuilder},
-        opcode::{BhsOpcode, Opcode},
-        snack::SnackRequest,
+        opcode::Opcode,
+        parse::Pdu,
+        reject::{reject_description::RejectReason, response::RejectPdu},
+        snack::{SnackRejected, SnackRequest, SnackRequestBuilder},
     },
 };
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0} SNACK rejected: Protocol Service CRC error")]
-pub(crate) struct SnackRejected(pub(crate) &'static str);
-
 mod status;
-pub(super) use status::StatusWindow;
+pub(super) use status::{ReceiptLog, StatusWindow};
 
 impl ClientConnection {
     /// Abandoning a transfer without its final status leaves the connection
@@ -48,7 +47,8 @@ impl ClientConnection {
 
     pub(crate) fn track_status(&self, ack: &Arc<AtomicU32>) {
         if self.erl1() {
-            self.recovery.get_or_init(|| StatusWindow::new(ack.clone()));
+            self.recovery
+                .get_or_init(|| Box::new(StatusWindow::new(ack.clone())));
         }
     }
 
@@ -60,9 +60,9 @@ impl ClientConnection {
         }
     }
 
-    pub(crate) async fn send_snack(&self, snack: SnackRequest) -> Result<()> {
+    pub(crate) async fn send_snack(&self, snack: SnackRequestBuilder) -> Result<()> {
         let mut header = [0; HEADER_LEN];
-        snack.to_bhs_bytes(&mut header)?;
+        snack.header.to_bhs_bytes(&mut header)?;
         self.send(PduRequest::<SnackRequest>::new_request(header, &self.cfg))
             .await
     }
@@ -70,8 +70,7 @@ impl ClientConnection {
     /// One solicited NOP-In exposes a lost final status even on an idle
     /// connection. All stalled exchanges share the same probe.
     pub(super) async fn probe_status(&self) -> Result<()> {
-        let Some(session) = self.session_ref.get().and_then(|sr| sr.session.upgrade())
-        else {
+        let Ok((_, session)) = self.bound_session() else {
             return Ok(());
         };
         let window = self.recovery.get().expect("ERL1 initialized");
@@ -91,23 +90,16 @@ impl ClientConnection {
             .await
     }
 
-    fn handle_event(&self, event: u8, cid: Cid) -> Result<()> {
-        if matches!(event, 0 | 255) {
-            tracing::warn!(event, "asynchronous target notification");
-            return Ok(());
-        }
-        let sr = self
-            .session_ref
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("unbound Async Message"))?;
-        let session = sr
-            .session
-            .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("session dropped"))?;
+    /// React to an Async Message from the target (RFC 7143 §11.9.1).
+    fn handle_event(&self, event: AsyncEvent) -> Result<()> {
+        let binding = || self.bound_session().context("Async Message");
         match event {
-            1 => {
+            AsyncEvent::Scsi | AsyncEvent::Vendor => {
+                tracing::warn!(?event, "asynchronous target notification")
+            },
+            AsyncEvent::RequestLogout => {
+                let (local, session) = binding()?;
                 self.quiesce_writes();
-                let local = sr.cid;
                 // The socket reader must remain available for Logout Response.
                 tokio::spawn(async move {
                     if let Err(error) = session
@@ -116,73 +108,76 @@ impl ClientConnection {
                         && let Some(connection) = session.conns.get(&local)
                     {
                         connection
+                            .value()
                             .conn
                             .poison(format!("target requested logout failed: {error}"));
                     }
                 });
             },
-            2 => {
+            AsyncEvent::DropConnection(cid) => {
+                let (_, session) = binding()?;
                 if let Some(connection) = session.conns.get(&cid) {
-                    connection.conn.poison("target dropped connection");
+                    connection.value().conn.poison("target dropped connection");
                 }
             },
-            3 => {
+            AsyncEvent::DropSession => {
+                let (_, session) = binding()?;
                 for connection in session.conns.iter() {
-                    connection.conn.poison("target dropped session");
+                    connection.value().conn.poison("target dropped session");
                 }
             },
-            _ => bail!("unsupported asynchronous event {event}"),
+            AsyncEvent::Unsupported(code) => {
+                bail!("unsupported asynchronous event {code}")
+            },
         }
         Ok(())
     }
 
+    /// ERL1 filter applied by the read loop to every incoming PDU.
+    ///
+    /// Tracks StatSN, requests retransmission of missing or corrupt statuses
+    /// and consumes PDUs that the connection handles itself (probe replies,
+    /// Async Messages, Data-Out digest Rejects). Returns whether the PDU should
+    /// still be delivered to its exchange; a Reject is re-addressed to the
+    /// ITT of the PDU it rejects.
     pub(super) async fn recover_incoming(
         &self,
+        receipts: &mut ReceiptLog,
         incoming: &mut IncomingPdu,
     ) -> Result<bool> {
         let window = self.recovery.get().expect("ERL1 initialized");
-        let h = &incoming.pdu.header;
-        let op = BhsOpcode::try_from(h[0])?.opcode;
-        ensure!(
-            op != Opcode::LoginResp && h[0] & 0x20 != 0,
-            "unexpected full-feature opcode {op:?}"
-        );
-        let start = usize::from(h[4]) * 4
-            + 4 * usize::from(self.cfg.login.integrity.header_digest == Digest::CRC32C);
-        let len = u32::from_be_bytes([0, h[5], h[6], h[7]]) as usize;
-        ensure!(op != Opcode::ReadyToTransfer || len == 0, "R2T has data");
-        let data = incoming
-            .pdu
-            .payload
-            .get(start..)
-            .ok_or_else(|| anyhow::anyhow!("truncated PDU"))?;
-        // The READ exchange handles damaged Data-In, including S=1, by DataSN.
-        let corrupt = op != Opcode::ScsiDataIn
-            && len > 0
-            && self.cfg.login.integrity.data_digest == Digest::CRC32C
-            && {
-                let (body, digest) = data
-                    .split_at_checked(len.next_multiple_of(4))
-                    .ok_or_else(|| anyhow::anyhow!("truncated data segment"))?;
-                crc32c::crc32c(body).to_le_bytes() != digest
-            };
-        let sn = u32::from_be_bytes(h[24..28].try_into()?);
-        let numbered = match op {
-            Opcode::ScsiDataIn if h[1] & 1 == 0 => return Ok(true),
-            Opcode::ReadyToTransfer => false,
-            Opcode::NopIn if incoming.unsolicited_nop => false,
-            _ => true,
+        let header = Pdu::from_bhs_bytes(&mut incoming.pdu.header)?;
+        let Some(sn) = header.status_sn()? else {
+            // The READ state machine verifies each Data-In by DataSN.
+            return Ok(true);
+        };
+        // R2T and unsolicited NOP-In carry StatSN without consuming it.
+        let numbered =
+            !matches!(header, Pdu::ReadyToTransfer(_)) && !incoming.unsolicited_nop;
+        let replacement = matches!(header, Pdu::ScsiDataIn(_))
+            || matches!(&header, Pdu::ScsiCommandResponse(h) if h.snack_tag.get() != 0);
+        let (data, corrupt) = if matches!(header, Pdu::ScsiDataIn(_)) {
+            // Even a Data-In with S set uses DataSN for digest recovery.
+            (&[][..], false)
+        } else {
+            header.recovery_data(
+                &incoming.pdu.payload,
+                self.cfg.login.integrity.header_digest == Digest::CRC32C,
+                self.cfg.login.integrity.data_digest == Digest::CRC32C,
+            )?
         };
         if corrupt && !numbered {
             return Ok(false);
         }
-        let (deliver, snack) = window.observe(
+        let status::Verdict { deliver, snack } = receipts.observe(
+            window,
             sn,
             incoming.itt,
-            numbered,
-            corrupt,
-            op == Opcode::ScsiDataIn
-                || (op == Opcode::ScsiCommandResp && h[20..24] != [0; 4]),
+            status::StatusKind {
+                numbered,
+                corrupt,
+                replacement,
+            },
             self.cfg
                 .runtime
                 .response_queue_capacity
@@ -194,33 +189,36 @@ impl ClientConnection {
         if !deliver || corrupt {
             return Ok(false);
         }
-        if op == Opcode::NopIn && numbered && window.finish_probe(incoming.itt) {
-            window.complete(sn);
-            return Ok(false);
-        }
-        if op == Opcode::AsyncMessage {
-            window.complete(sn);
-            self.handle_event(h[36], Cid::new(u16::from_be_bytes([h[38], h[39]])))?;
-            return Ok(false);
-        }
-        if op == Opcode::Reject {
-            ensure!(len >= HEADER_LEN, "truncated Reject");
-            let original = BhsOpcode::try_from(data[0])?.opcode;
-            let itt = Itt::from(u32::from_be_bytes(data[16..20].try_into()?));
-            window.complete(sn);
-            if original == Opcode::ScsiDataOut && h[2] == 2 {
-                // Only a new Recovery R2T authorizes another Data-Out.
+        match header {
+            Pdu::NopInResponse(_) if numbered && window.finish_probe(incoming.itt) => {
+                window.complete(sn);
                 return Ok(false);
-            }
-            ensure!(
-                itt.get() != Itt::RESERVED,
-                "connection-level SNACK rejected, reason {:#x}",
-                h[2]
-            );
-            incoming.itt = itt;
-            if original == Opcode::ScsiCommandReq && h[2] != 2 {
-                bail!("command rejected, CmdSN gap (reason {:#x})", h[2]);
-            }
+            },
+            Pdu::AsyncMessage(message) => {
+                window.complete(sn);
+                self.handle_event(message.notification())?;
+                return Ok(false);
+            },
+            Pdu::RejectPdu(reject) => {
+                let original = RejectPdu::original(data)?;
+                let reason = reject.reason.raw();
+                let digest_error =
+                    RejectReason::from_u8(reason) == RejectReason::DataDigestError;
+                window.complete(sn);
+                if original.opcode == Opcode::ScsiDataOut && digest_error {
+                    // Only a new Recovery R2T authorizes another Data-Out.
+                    return Ok(false);
+                }
+                ensure!(
+                    original.itt.get() != Itt::RESERVED,
+                    "connection-level SNACK rejected, reason {reason:#x}"
+                );
+                incoming.itt = original.itt;
+                if original.opcode == Opcode::ScsiCommandReq && !digest_error {
+                    bail!("command rejected, CmdSN gap (reason {reason:#x})");
+                }
+            },
+            _ => {},
         }
         Ok(true)
     }

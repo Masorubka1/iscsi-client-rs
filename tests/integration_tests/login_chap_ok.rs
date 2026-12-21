@@ -5,22 +5,17 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::{
-        config::{AuthConfig, Config},
-        logger::init_logger,
-    },
+    cfg::config::{AuthConfig, Config},
     client::pool_sessions::Pool,
     models::nop::request::NopOutRequest,
     state_machine::nop_states::NopCtx,
 };
 
-use crate::integration_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_chap_ok() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     let cfg: Config = load_config()?;
 

@@ -6,7 +6,6 @@ use iscsi_client_rs::{
     cfg::{
         config::{AuthConfig, Config},
         enums::{Digest, SessionType},
-        logger::init_logger,
     },
     state_machine::discovery::DiscoveredTarget,
 };
@@ -19,7 +18,7 @@ use crate::integration_tests::common::test_path;
 /// `TargetName`, and forces plain discovery with no digests.
 #[tokio::test]
 async fn send_targets_discovery() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     let mut cfg =
         Config::load_from_file(&test_path()).context("failed to load test config")?;

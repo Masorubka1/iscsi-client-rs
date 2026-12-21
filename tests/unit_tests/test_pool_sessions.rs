@@ -98,11 +98,12 @@ async fn check_rejected_connection(
         )
         .await?;
     assert_eq!(logged_in, tsih);
-    let session = pool.sessions.get(&tsih).context("missing session")?.clone();
+    let session = pool.session(tsih)?;
     let before = session
         .conns
         .get(&Cid::ZERO)
         .context("missing CID")?
+        .value()
         .clone();
 
     let second = ClientConnection::connect(cfg, stop.child_token()).await?;
@@ -115,7 +116,7 @@ async fn check_rejected_connection(
         .get(&Cid::ZERO)
         .context("original CID removed")?;
     assert!(Arc::ptr_eq(&before, after.value()));
-    assert!(Arc::ptr_eq(&after.conn, &original));
+    assert!(Arc::ptr_eq(&after.value().conn, &original));
     assert_eq!(session.conns.len(), 1);
     assert_eq!(pool.sessions.len(), 1);
 
@@ -458,10 +459,56 @@ async fn erl1_second_connection_inherits_session_negotiation() -> Result<()> {
         pool.sessions
             .get(&tsih)
             .context("missing ERL1 session")?
+            .value()
             .conns
             .len(),
         2
     );
     pool.cancel_token().cancel();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_logins_publish_one_connection_for_the_same_cid() -> Result<()> {
+    let mut cfg = Config::load_from_file("tests/config.yaml")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    cfg.login.transport.target_address = listener.local_addr()?.to_string();
+    let negotiation = login_keys_operational(&cfg);
+    let pool = Pool::new(&cfg);
+    let tsih = Tsih::new(1);
+    let connect =
+        || ClientConnection::connect(cfg.clone(), pool.cancel_token().child_token());
+    let first = connect().await?;
+    let second = connect().await?;
+    let login = |conn| {
+        let pool = pool.clone();
+        let target = Arc::from(cfg.login.identity.target_name.as_str());
+        tokio::spawn(async move {
+            pool.login_and_insert(target, Isid::new([0, 1, 2, 3, 4, 5]), Cid::ZERO, conn)
+                .await
+        })
+    };
+    let a = login(first.clone());
+    let b = login(second.clone());
+    let _peers = tokio::try_join!(
+        accept_login(&listener, &negotiation, tsih),
+        accept_login(&listener, &negotiation, tsih),
+    )?;
+    let (a, b) = tokio::try_join!(a, b)?;
+    let (winner, loser, err) = match (a, b) {
+        (Ok(id), Err(e)) if id == tsih => (first, second, e),
+        (Err(e), Ok(id)) if id == tsih => (second, first, e),
+        other => anyhow::bail!("expected exactly one successful login, got {other:?}"),
+    };
+    assert!(err.to_string().contains("CID=0 already exists"));
+    let session = pool.session(tsih)?;
+    assert_eq!(pool.sessions.len(), 1);
+    assert_eq!(session.conns.len(), 1);
+    let active = session.conns.get(&Cid::ZERO).context("missing winner")?;
+    assert!(Arc::ptr_eq(&active.value().conn, &winner));
+    let err = timeout(Duration::from_secs(1), loser.send_keepalive(0.into()))
+        .await?
+        .expect_err("loser must not be bound");
+    assert!(err.to_string().contains("not bound"), "{err:#}");
     Ok(())
 }

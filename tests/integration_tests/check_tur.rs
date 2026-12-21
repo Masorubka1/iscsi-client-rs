@@ -5,18 +5,14 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::{config::Config, logger::init_logger},
-    client::pool_sessions::Pool,
-    state_machine::tur_states::TurCtx,
+    cfg::config::Config, client::pool_sessions::Pool, state_machine::tur_states::TurCtx,
 };
 
-use crate::integration_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 #[tokio::test]
 async fn login_and_tur() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     let cfg: Config = load_config()?;
     let conn = connect_cfg(&cfg).await?;
@@ -79,10 +75,17 @@ async fn logical_unit_reset() -> Result<()> {
         session.logical_unit_reset(cid, lun).await?,
         TaskManagementResponseCode::FunctionComplete
     );
-    // Consume a possible Unit Attention on the first command after reset.
+    // A reset can queue several Unit Attentions (SAM-5 §5.14); each TUR
+    // clears one. The LUN must become ready once they are consumed.
     let tur = |env| TurCtx::from_execute_env(env, lun);
-    let _ = session.execute_with_ctx(cid, tur).await;
-    session.execute_with_ctx(cid, tur).await?;
+    let mut attempts = 0;
+    while let Err(error) = session.execute_with_ctx(cid, tur).await {
+        attempts += 1;
+        anyhow::ensure!(
+            attempts < 8,
+            "LUN not ready after {attempts} TURs: {error:#}"
+        );
+    }
     pool.shutdown_gracefully(Duration::from_secs(10)).await?;
     Ok(())
 }

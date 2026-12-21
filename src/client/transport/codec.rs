@@ -5,10 +5,7 @@
 
 use anyhow::Result;
 
-use crate::models::{
-    common::{BasicHeaderSegment, Builder},
-    opcode::BhsOpcode,
-};
+use crate::models::common::{BasicHeaderSegment, Builder};
 
 /// A trait for serializing a Protocol Data Unit (PDU) into a byte
 /// representation for transmission.
@@ -38,14 +35,9 @@ pub trait ToBytes: Sized {
 /// structured PDU objects. It requires the implementing type to also implement
 /// BasicHeaderSegment for header access.
 pub trait FromBytes: Sized + BasicHeaderSegment {
-    /// Parse the full PDU from a contiguous byte buffer.
-    ///
-    /// The parsed `Response` (often a tuple of header struct, payload bytes,
-    /// and digest), or an error if parsing fails.
-    fn from_bhs_bytes(bytes: &mut [u8]) -> Result<&mut Self> {
-        let _ = BhsOpcode::try_from(bytes[0])
-            .map_err(|e| anyhow::anyhow!("invalid opcode: {}", e))?;
-        Self::from_bhs_bytes(bytes)
+    /// Parse a fixed-size basic header using the concrete PDU layout.
+    fn from_bhs_bytes(_bytes: &mut [u8]) -> Result<&mut Self> {
+        anyhow::bail!("missing BHS parser for {}", std::any::type_name::<Self>())
     }
 }
 

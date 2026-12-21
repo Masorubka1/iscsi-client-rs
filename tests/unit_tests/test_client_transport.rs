@@ -61,16 +61,19 @@ async fn fragmented_responses_are_framed_and_routed_to_their_requests() -> Resul
     let mut cdb = [0; 16];
     build_read_capacity10(&mut cdb, 0, false, 0);
     let mut first = ReadCtx::new(
-        conn.clone(),
+        link(conn.clone(), cmd_sn.clone(), exp_stat_sn.clone()),
         Lun::ZERO,
         &itt,
-        cmd_sn.clone(),
-        exp_stat_sn.clone(),
         8,
         cdb,
     );
-    let mut second =
-        ReadCtx::new(conn.clone(), Lun::ZERO, &itt, cmd_sn, exp_stat_sn, 8, cdb);
+    let mut second = ReadCtx::new(
+        link(conn.clone(), cmd_sn, exp_stat_sn),
+        Lun::ZERO,
+        &itt,
+        8,
+        cdb,
+    );
     let cancel = CancellationToken::new();
     let result = tokio::try_join!(first.execute(&cancel), second.execute(&cancel));
     stop.cancel();
@@ -79,4 +82,19 @@ async fn fragmented_responses_are_framed_and_routed_to_their_requests() -> Resul
     assert_eq!(first.data, [1; 8]);
     assert_eq!(second.data, [2; 8]);
     Ok(())
+}
+
+/// A detached connection sharing the given counters with the test.
+fn link(
+    conn: std::sync::Arc<ClientConnection>,
+    cmd_sn: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    exp_stat_sn: std::sync::Arc<std::sync::atomic::AtomicU32>,
+) -> std::sync::Arc<iscsi_client_rs::client::pool_sessions::Connection> {
+    std::sync::Arc::new(iscsi_client_rs::client::pool_sessions::Connection {
+        cid: iscsi_client_rs::models::identifiers::Cid::ZERO,
+        conn,
+        cmd_sn,
+        exp_stat_sn,
+        itt_gen: std::sync::Arc::default(),
+    })
 }

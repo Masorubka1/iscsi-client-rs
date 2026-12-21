@@ -35,6 +35,7 @@ enum Operation {
     Write,
     Read,
     ReadVerified,
+    ReadSegmented,
 }
 
 impl Operation {
@@ -43,6 +44,7 @@ impl Operation {
             Self::Write => "write",
             Self::Read => "read",
             Self::ReadVerified => "read_verified",
+            Self::ReadSegmented => "read_segmented",
         }
     }
 }
@@ -70,6 +72,8 @@ async fn batch(
             let mut latencies = Vec::new();
             let slots = REGION / bytes;
             let mut index = lane;
+            let mut previous = Vec::new();
+            let mut segments = Vec::new();
             while match limit {
                 Limit::Until(end) => Instant::now() < end,
                 Limit::Count(count) => index < count,
@@ -83,20 +87,29 @@ async fn batch(
                     let cdb = Write10::new(lba, blocks).build();
                     session
                         .execute_with_ctx(Cid::ZERO, |env| {
-                            WriteCtx::from_execute_env(
-                                env,
-                                disk.lun,
-                                cdb,
-                                pattern.to_vec(),
-                            )
+                            WriteCtx::from_slice(env, disk.lun, cdb, pattern)
                         })
                         .await?;
                     latencies.push(started.elapsed());
+                } else if matches!(op, Operation::ReadSegmented) {
+                    let cdb = Read10::new(lba, blocks).build();
+                    let read = session
+                        .execute_with_ctx(Cid::ZERO, |env| {
+                            ReadCtx::from_execute_env(env, disk.lun, bytes as u32, cdb)
+                                .segmented()
+                                .with_buffer(std::mem::take(&mut segments))
+                        })
+                        .await?;
+                    latencies.push(started.elapsed());
+                    let received: usize = read.data.iter().map(|part| part.len()).sum();
+                    ensure!(received == bytes, "short segmented read at LBA {lba}");
+                    segments = read.data;
                 } else {
                     let cdb = Read10::new(lba, blocks).build();
                     let read = session
                         .execute_with_ctx(Cid::ZERO, |env| {
                             ReadCtx::from_execute_env(env, disk.lun, bytes as u32, cdb)
+                                .with_buffer(std::mem::take(&mut previous))
                         })
                         .await?;
                     latencies.push(started.elapsed());
@@ -104,6 +117,7 @@ async fn batch(
                     if matches!(op, Operation::ReadVerified) {
                         ensure!(read.data[..] == *pattern, "read mismatch at LBA {lba}");
                     }
+                    previous = read.data;
                 }
             }
             Ok::<_, anyhow::Error>(latencies)
@@ -116,7 +130,7 @@ async fn batch(
     Ok(samples)
 }
 
-#[tokio::main(worker_threads = 4)]
+#[tokio::main]
 async fn main() -> Result<()> {
     let Ok(port) = std::env::var("ISCSI_BENCH_DISPOSABLE_PORT") else {
         eprintln!("Run bash ci/bench.sh to create a disposable target");
@@ -216,10 +230,12 @@ async fn main() -> Result<()> {
     }
     for &bytes in sizes {
         for depth in [1, 8, 32] {
-            for op in [Operation::Write, Operation::ReadVerified, Operation::Read] {
-                if !full && matches!(op, Operation::Read) {
-                    continue;
-                }
+            for op in [
+                Operation::Write,
+                Operation::ReadVerified,
+                Operation::Read,
+                Operation::ReadSegmented,
+            ] {
                 let warmup = if full {
                     Limit::Until(Instant::now() + Duration::from_secs(5))
                 } else {
@@ -255,7 +271,11 @@ async fn main() -> Result<()> {
                          2},{p50:.2},{p99:.2},{cpu_pct:.2},{allocs:.3},{mode},{trial},\
                          {seconds:.4},{trial_seconds}"
                     );
-                    println!("{row}");
+                    println!(
+                        "{profile} {op} {bytes} bytes QD {depth} trial {trial}: \
+                         {iops:.1} IOPS, {mib:.2} MiB/s, p50 {p50:.1} us, p99 {p99:.1} \
+                         us, CPU {cpu_pct:.1}%, {allocs:.3} allocs/op"
+                    );
                     writeln!(csv, "{row}")?;
                 }
             }

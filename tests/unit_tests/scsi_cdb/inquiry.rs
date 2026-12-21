@@ -3,7 +3,6 @@
 
 use iscsi_client_rs::scsi_cdb::responses::inquiry::*;
 
-
 #[test]
 fn parse_std_inquiry_min() {
     // Minimal 36-byte standard INQUIRY (EVPD=0)
@@ -47,4 +46,46 @@ fn parse_vpd_device_id_basic() {
     assert_eq!(v[0].identifier, "ABCD");
     assert_eq!(v[0].code_set, 0x02);
     assert_eq!(v[0].id_type, 0x00);
+}
+
+#[test]
+fn standard_inquiry_fields_are_independent() -> anyhow::Result<()> {
+    let mut buf = [0; 36];
+    for byte in u8::MIN..=u8::MAX {
+        buf[0] = byte;
+        buf[1] = byte;
+        buf[3] = byte;
+        let info = parse_inquiry_standard(&buf)?;
+        assert_eq!(info.peripheral_qualifier, byte >> 5);
+        assert_eq!(info.device_type, byte & 31);
+        assert_eq!(info.rmb, byte >= 128);
+        assert_eq!(info.response_data_format, byte & 15);
+    }
+    assert_eq!(
+        parse_inquiry_standard(&buf)?.device_type_str(),
+        "Unknown/Reserved"
+    );
+    buf[0] = 0xa5;
+    assert_eq!(parse_inquiry_standard(&buf)?.device_type_str(), "CD/DVD");
+    assert!(parse_inquiry_standard(&buf[..35]).is_err());
+    Ok(())
+}
+
+#[test]
+fn vpd_designators_mask_protocol_and_ignore_reserved_byte() -> anyhow::Result<()> {
+    let page = [
+        0, 0x83, 0, 18, 0x53, 0xe8, 0xff, 2, 0xc3, 0xa9, 0x01, 0x13, 0, 2, 0xde, 0xad,
+        0x0f, 0x00, 0, 2, 0x00, 0xff,
+    ];
+    let ids = parse_vpd_device_id(&page)?;
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0].identifier, "é");
+    assert_eq!(ids[0].code_set, 3);
+    assert!(ids[0].piv);
+    assert_eq!(ids[0].association, 2);
+    assert_eq!(ids[0].id_type, 8);
+    assert_eq!(ids[1].identifier, "DEAD");
+    assert_eq!(ids[2].identifier, "00FF");
+    assert!(parse_vpd_device_id(&page[..page.len() - 1]).is_err());
+    Ok(())
 }

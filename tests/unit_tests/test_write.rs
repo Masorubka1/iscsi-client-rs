@@ -8,6 +8,7 @@ use bytes::Bytes;
 use hex::FromHex;
 use iscsi_client_rs::{
     cfg::{cli::resolve_config_path, config::Config},
+    client::pool_sessions::Connection,
     control_block::write::build_write10,
     models::{
         command::{
@@ -112,10 +113,7 @@ fn test_write_response_parse() -> Result<()> {
 
 #[tokio::test]
 async fn write_spans_unsolicited_data_and_two_r2t_windows() -> Result<()> {
-    use std::{
-        sync::{Arc, atomic::AtomicU32},
-        time::Duration,
-    };
+    use std::time::Duration;
 
     use iscsi_client_rs::{
         cfg::enums::YesNo,
@@ -144,11 +142,9 @@ async fn write_spans_unsolicited_data_and_two_r2t_windows() -> Result<()> {
     build_write10(&mut cdb, 0, 6, 0, 0);
     let payload: Vec<u8> = (0..6).flat_map(|i| [i; 512]).collect();
     let mut ctx = WriteCtx::new(
-        conn.clone(),
+        Connection::detached(conn.clone(), 1, 0),
         Lun::ZERO,
         &IttGen::default(),
-        Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU32::new(0)),
         cdb,
         payload,
     );

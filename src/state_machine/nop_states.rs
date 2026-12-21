@@ -5,10 +5,7 @@
 
 use std::{
     marker::PhantomData,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use anyhow::{Context, Result};
@@ -16,7 +13,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    client::{Exchange, client::ClientConnection, pool_sessions::ExecuteEnv},
+    client::{
+        Exchange,
+        pool_sessions::{Connection, ExecuteEnv},
+    },
     models::{
         common::HEADER_LEN,
         data_fromat::{PduRequest, PduResponse},
@@ -33,11 +33,12 @@ use crate::{
 pub struct NopCtx<'a> {
     _lt: PhantomData<&'a ()>,
 
-    pub conn: Arc<ClientConnection>,
+    /// The connection and session counters this NOP runs on.
+    pub link: Arc<Connection>,
     pub lun: Lun,
     pub itt: Itt,
+    /// CmdSN snapshot; NOP-Out is immediate and does not advance it.
     pub cmd_sn: u32,
-    pub exp_stat_sn: Arc<AtomicU32>,
     pub ttt: u32,
     pub buf: [u8; HEADER_LEN],
 
@@ -47,31 +48,17 @@ pub struct NopCtx<'a> {
 
 impl<'a> NopCtx<'a> {
     pub fn from_execute_env(env: ExecuteEnv, lun: Lun, ttt: u32) -> Self {
-        Self::new(
-            env.conn,
-            lun,
-            env.itt_gen.as_ref(),
-            env.cmd_sn,
-            env.exp_stat_sn,
-            ttt,
-        )
+        let itt_gen = env.link.itt_gen.clone();
+        Self::new(env.link, lun, &itt_gen, ttt)
     }
 
     /// Creates a new `NopCtx` for initiating a NOP-Out exchange.
-    pub fn new(
-        conn: Arc<ClientConnection>,
-        lun: Lun,
-        itt_gen: &IttGen,
-        cmd_sn: Arc<AtomicU32>,
-        exp_stat_sn: Arc<AtomicU32>,
-        ttt: u32,
-    ) -> Self {
+    pub fn new(link: Arc<Connection>, lun: Lun, itt_gen: &IttGen, ttt: u32) -> Self {
         Self {
-            conn,
+            cmd_sn: link.cmd_sn.load(Ordering::SeqCst),
+            link,
             lun,
             itt: itt_gen.fetch_inc(),
-            cmd_sn: cmd_sn.load(Ordering::SeqCst),
-            exp_stat_sn,
             ttt,
             buf: [0u8; HEADER_LEN],
             state: Some(NopStates::Start(Start)),
@@ -92,28 +79,25 @@ impl<'a> NopCtx<'a> {
             .as_ref()
             .context("missing NOP-In")?
             .header_view()?;
-        if !self.conn.erl1() || header.initiator_task_tag.get() != Itt::RESERVED {
-            self.conn
-                .complete_status(&self.exp_stat_sn, header.stat_sn.get());
+        if !self.link.conn.erl1() || header.initiator_task_tag.get() != Itt::RESERVED {
+            self.link
+                .conn
+                .complete_status(&self.link.exp_stat_sn, header.stat_sn.get());
         }
         Ok(header)
     }
 
     /// Creates a new `NopCtx` for replying to a NOP-In.
     pub fn for_reply(
-        conn: Arc<ClientConnection>,
-        _itt_gen: &IttGen,
-        cmd_sn: Arc<AtomicU32>,
-        exp_stat_sn: Arc<AtomicU32>,
+        link: Arc<Connection>,
         response: PduResponse<NopInResponse>,
     ) -> Result<Self> {
         let header = response.header_view()?;
         Ok(Self {
-            conn,
+            cmd_sn: link.cmd_sn.load(Ordering::SeqCst),
+            link,
             lun: header.lun.get().into(),
             itt: Itt::new(0)?,
-            cmd_sn: cmd_sn.load(Ordering::SeqCst),
-            exp_stat_sn,
             ttt: header.target_task_tag.get(),
             buf: [0u8; HEADER_LEN],
             last_response: Some(response),
@@ -147,7 +131,7 @@ type NopStepOut = Result<Transition<NopStates>>;
 
 impl StateMachine<NopCtx<'_>, NopStepOut> for Start {
     async fn step(&self, ctx: &mut NopCtx<'_>, io: &mut Exchange) -> NopStepOut {
-        let exp_stat_sn = ctx.exp_stat_sn.load(Ordering::SeqCst);
+        let exp_stat_sn = ctx.link.exp_stat_sn.load(Ordering::SeqCst);
 
         let header = NopOutRequestBuilder::new()
             .cmd_sn(ctx.cmd_sn)
@@ -159,8 +143,9 @@ impl StateMachine<NopCtx<'_>, NopStepOut> for Start {
 
         header.header.to_bhs_bytes(ctx.buf.as_mut_slice())?;
 
-        let builder = PduRequest::<NopOutRequest>::new_request(ctx.buf, &ctx.conn.cfg);
-        io.start(&ctx.conn, ctx.itt, builder).await?;
+        let builder =
+            PduRequest::<NopOutRequest>::new_request(ctx.buf, &ctx.link.conn.cfg);
+        io.start(&ctx.link.conn, ctx.itt, builder).await?;
         Ok(Transition::Next(NopStates::Wait(Wait)))
     }
 }
@@ -188,14 +173,14 @@ impl StateMachine<NopCtx<'_>, NopStepOut> for Reply {
             .initiator_task_tag(Itt::RESERVED)
             .target_task_tag(ctx.ttt)
             .cmd_sn(ctx.cmd_sn)
-            .exp_stat_sn(ctx.exp_stat_sn.load(Ordering::SeqCst))
+            .exp_stat_sn(ctx.link.exp_stat_sn.load(Ordering::SeqCst))
             .header;
 
         hdr.to_bhs_bytes(ctx.buf.as_mut_slice())?;
-        let pdu = PduRequest::<NopOutRequest>::new_request(ctx.buf, &ctx.conn.cfg);
+        let pdu = PduRequest::<NopOutRequest>::new_request(ctx.buf, &ctx.link.conn.cfg);
 
         // Response — fire-and-forget (ITT = RESERVED)
-        ctx.conn.send(pdu).await?;
+        ctx.link.conn.send(pdu).await?;
 
         Ok(Transition::Done)
     }
@@ -217,7 +202,7 @@ impl<'s> StateMachineCtx<NopCtx<'s>, PduResponse<NopInResponse>> for NopCtx<'s> 
         _cancel: &CancellationToken,
     ) -> Result<PduResponse<NopInResponse>> {
         debug!("Loop Nop");
-        self.conn.track_status(&self.exp_stat_sn);
+        self.link.conn.track_status(&self.link.exp_stat_sn);
         let initial = self.state.take().context("state must be set NopCtx")?;
         run(self, initial).await?;
         self.last_response.take().context("no last response in ctx")

@@ -8,14 +8,15 @@ use std::{collections::BTreeMap, sync::atomic::Ordering};
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 
-use super::{Exchange, ReadCtx, ScsiCommandResponse, ScsiDataIn};
+use super::{Exchange, ReadBuffer, ReadCtx, ScsiCommandResponse, ScsiDataIn};
 use crate::models::{
     common::BasicHeaderSegment,
     data_fromat::{DataDigestMismatch, PduResponse},
     identifiers::Ttt,
-    opcode::{BhsOpcode, Opcode},
+    opcode::Opcode,
     parse::Pdu,
-    snack::SnackRequest,
+    reject::response::RejectPdu,
+    snack::{SnackRejected, SnackRequestBuilder},
 };
 
 #[derive(Default)]
@@ -34,18 +35,26 @@ struct Recovery {
 }
 
 impl Recovery {
-    async fn request(&self, ctx: &ReadCtx<'_>, start: u32, count: u32) -> Result<()> {
-        ctx.conn
-            .send_snack(SnackRequest::data(
-                ctx.itt,
-                start,
-                count,
-                ctx.exp_stat_sn.load(Ordering::SeqCst),
-            ))
+    async fn request(
+        &self,
+        ctx: &ReadCtx<'_, impl ReadBuffer>,
+        start: u32,
+        count: u32,
+    ) -> Result<()> {
+        ctx.link
+            .conn
+            .send_snack(
+                SnackRequestBuilder::data(ctx.itt, start, count)
+                    .exp_stat_sn(ctx.link.exp_stat_sn.load(Ordering::SeqCst).into()),
+            )
             .await
     }
 
-    async fn cover_gap(&mut self, ctx: &ReadCtx<'_>, until: u32) -> Result<()> {
+    async fn cover_gap(
+        &mut self,
+        ctx: &ReadCtx<'_, impl ReadBuffer>,
+        until: u32,
+    ) -> Result<()> {
         if until > self.covered {
             ensure!(until <= ctx.read_len, "implausible DataSN gap");
             self.request(ctx, self.covered, until - self.covered)
@@ -57,49 +66,48 @@ impl Recovery {
 
     // Drop only the unacknowledged suffix when a run cannot be buffered.
     // The target may change segment boundaries and must return tagged status.
-    async fn resegment(&mut self, ctx: &mut ReadCtx<'_>) -> Result<()> {
+    async fn resegment(&mut self, ctx: &mut ReadCtx<'_, impl ReadBuffer>) -> Result<()> {
         ensure!(self.tag < 3, "R-Data recovery exhausted");
         self.tag += 1;
         self.status = None;
         self.next = self.acknowledged.0;
         self.covered = self.next;
-        ctx.rt.acc.truncate(self.acknowledged.1);
+        ctx.rt.acc.truncate(self.acknowledged.1)?;
         ctx.last_response = None;
         self.end = None;
         self.buffered.clear();
         self.buffered_bytes = 0;
         self.retries.clear();
-        ctx.conn
-            .send_snack(SnackRequest::r_data(
-                ctx.itt,
-                self.tag,
-                ctx.exp_stat_sn.load(Ordering::SeqCst),
-            )?)
+        ctx.link
+            .conn
+            .send_snack(
+                SnackRequestBuilder::r_data(ctx.itt, self.tag)?
+                    .exp_stat_sn(ctx.link.exp_stat_sn.load(Ordering::SeqCst).into()),
+            )
             .await
     }
 
-    fn fail_rejected(&self, ctx: &ReadCtx<'_>) -> Result<()> {
+    fn fail_rejected(&self, ctx: &ReadCtx<'_, impl ReadBuffer>) -> Result<()> {
         if self.rejected
             && let Some(sn) = self.status
         {
-            ctx.conn.complete_status(&ctx.exp_stat_sn, sn);
-            return Err(crate::client::connection::SnackRejected("READ").into());
+            ctx.link.conn.complete_status(&ctx.link.exp_stat_sn, sn);
+            return Err(SnackRejected("READ").into());
         }
         Ok(())
     }
 
     async fn receive_data(
         &mut self,
-        ctx: &mut ReadCtx<'_>,
+        ctx: &mut ReadCtx<'_, impl ReadBuffer>,
         mut pdu: PduResponse<ScsiDataIn>,
         data: Bytes,
     ) -> Result<bool> {
-        let valid = match pdu.parse_with_buff(&data) {
+        let valid = match pdu.parse_owned(data) {
             Ok(()) => true,
             Err(error) if error.is::<DataDigestMismatch>() => false,
             Err(error) => return Err(error),
         };
-        drop(data);
         let h = pdu.header_view()?;
         let sn = h.data_sn.get();
         if h.flags.s() && valid && self.tag == 0 {
@@ -130,7 +138,7 @@ impl Recovery {
         self.covered = self.covered.max(sn + 1);
         if !valid {
             ensure!(
-                self.retries.len() < ctx.conn.cfg.runtime.response_queue_capacity
+                self.retries.len() < ctx.link.conn.cfg.runtime.response_queue_capacity
                     || self.retries.contains_key(&sn),
                 "too many damaged Data-In PDUs"
             );
@@ -146,7 +154,7 @@ impl Recovery {
         self.retries.remove(&sn);
         if sn != self.next {
             self.buffered_bytes += h.get_data_length_bytes();
-            if self.buffered.len() >= ctx.conn.cfg.runtime.response_queue_capacity {
+            if self.buffered.len() >= ctx.link.conn.cfg.runtime.response_queue_capacity {
                 self.resegment(ctx).await?;
                 return Ok(false);
             }
@@ -160,7 +168,7 @@ impl Recovery {
 
         loop {
             let header = pdu.header_view()?;
-            let exp_stat_sn = ctx.exp_stat_sn.load(Ordering::SeqCst);
+            let exp_stat_sn = ctx.link.exp_stat_sn.load(Ordering::SeqCst);
             let stat_sn = header.stat_sn_or_rsvd.get();
             let ack = header
                 .flags
@@ -170,13 +178,12 @@ impl Recovery {
             self.next += 1;
             if let Some((lun, tag)) = ack {
                 let ttt = Ttt::new(tag)?;
-                ctx.conn
-                    .send_snack(SnackRequest::data_ack(
-                        lun.into(),
-                        ttt,
-                        self.next,
-                        exp_stat_sn,
-                    ))
+                ctx.link
+                    .conn
+                    .send_snack(
+                        SnackRequestBuilder::data_ack(lun.into(), ttt, self.next)
+                            .exp_stat_sn(exp_stat_sn.into()),
+                    )
                     .await?;
                 self.acknowledged = (self.next, ctx.rt.acc.len());
             }
@@ -185,7 +192,9 @@ impl Recovery {
                     self.next == self.covered && self.end.is_none(),
                     "premature Data-In status"
                 );
-                ctx.conn.complete_status(&ctx.exp_stat_sn, stat_sn);
+                ctx.link
+                    .conn
+                    .complete_status(&ctx.link.exp_stat_sn, stat_sn);
                 return Ok(true);
             }
             let Some(next) = self.buffered.remove(&self.next) else {
@@ -198,7 +207,10 @@ impl Recovery {
     }
 }
 
-pub(super) async fn receive(ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> Result<()> {
+pub(super) async fn receive(
+    ctx: &mut ReadCtx<'_, impl ReadBuffer>,
+    io: &mut Exchange,
+) -> Result<()> {
     let mut recovery = Recovery::default();
     let mut retried_at = None;
     loop {
@@ -209,7 +221,7 @@ pub(super) async fn receive(ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> Result<
         let (pdu, data): (PduResponse<Pdu>, Bytes) = if stalled {
             // A sequence can stall before the target sends any further StatSN.
             // Request only the missing prefix, or all remaining data for an open run.
-            let wait = ctx.conn.cfg.runtime.timeout_connection / 3;
+            let wait = ctx.link.conn.cfg.runtime.timeout_connection / 3;
             match tokio::time::timeout(wait, io.recv_raw()).await {
                 Ok(result) => result?,
                 Err(_) => {
@@ -225,18 +237,17 @@ pub(super) async fn receive(ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> Result<
         } else {
             io.recv_raw().await?
         };
-        match BhsOpcode::try_from(pdu.header_buf[0])?.opcode {
+        match pdu.opcode()? {
             Opcode::ScsiDataIn => {
                 if recovery.receive_data(ctx, pdu.rebind_pdu()?, data).await? {
                     return Ok(());
                 }
             },
             Opcode::Reject => {
-                let mut reject =
-                    pdu.rebind_pdu::<crate::models::reject::response::RejectPdu>()?;
-                reject.parse_with_buff(&data)?;
+                let mut reject = pdu.rebind_pdu::<RejectPdu>()?;
+                reject.parse_owned(data)?;
                 ensure!(
-                    reject.data()?[0] == Opcode::SnackReq as u8,
+                    RejectPdu::original(reject.data()?)?.opcode == Opcode::SnackReq,
                     "READ command rejected"
                 );
                 recovery.rejected = true;
@@ -244,14 +255,14 @@ pub(super) async fn receive(ctx: &mut ReadCtx<'_>, io: &mut Exchange) -> Result<
             },
             Opcode::ScsiCommandResp => {
                 let mut response = pdu.rebind_pdu::<ScsiCommandResponse>()?;
-                response.parse_with_buff(&data)?;
+                response.parse_owned(data)?;
                 let h = response.header_view()?;
                 if !recovery.rejected && h.snack_tag.get() != recovery.tag {
                     continue;
                 }
                 recovery.status = Some(h.stat_sn.get());
                 recovery.fail_rejected(ctx)?;
-                if h.status.raw() != 0 || h.response.raw() != 0 {
+                if !h.is_good() {
                     ctx.last_response = Some(response);
                     return Ok(());
                 }

@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::{config::AuthConfig, logger::init_logger},
+    cfg::config::AuthConfig,
     client::pool_sessions::Pool,
     control_block::{
         read::build_read10,
@@ -19,9 +19,7 @@ use iscsi_client_rs::{
 use serial_test::serial;
 use tokio::time::sleep;
 
-use crate::integration_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 fn pick_lba_from_isid(isid: iscsi_client_rs::models::identifiers::Isid) -> u32 {
     let s: u32 = isid.as_bytes().iter().map(|&b| b as u32).sum();
@@ -31,7 +29,7 @@ fn pick_lba_from_isid(isid: iscsi_client_rs::models::identifiers::Isid) -> u32 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn read_capacity_then_write10_plain() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     let cfg = Arc::new(load_config()?);
     if !matches!(cfg.login.auth, AuthConfig::None) {

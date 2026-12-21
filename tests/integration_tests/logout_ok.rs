@@ -5,19 +5,17 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::{config::Config, logger::init_logger},
+    cfg::config::Config,
     client::pool_sessions::Pool,
     models::{logout::common::LogoutReason, nop::request::NopOutRequest},
     state_machine::nop_states::NopCtx,
 };
 
-use crate::integration_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 #[tokio::test]
 async fn logout_close_session() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     let cfg: Config = load_config()?;
     let conn = connect_cfg(&cfg).await?;

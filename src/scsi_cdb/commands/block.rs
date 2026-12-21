@@ -38,36 +38,50 @@ block10!(XdWriteRead10, 0x53);
 block16!(Read16, 0x88);
 block16!(Write16, 0x8a);
 
+bitflags::bitflags! {
+    struct BlockFlags: u8 {
+        const PROTECT = 0b1110_0000;
+        const DPO = 1 << 4;
+        const FUA = 1 << 3;
+        const FUA_NV = 1 << 1;
+        const READ_WRITE = Self::PROTECT.bits() | Self::DPO.bits() | Self::FUA.bits();
+    }
+}
+
 macro_rules! read_write_flags {
-    ($name:ident, $mask:literal) => {
+    ($name:ident, $mask:expr) => {
         impl $name {
             /// Set all supported flags, clearing reserved bits.
             pub fn flags(mut self, flags: u8) -> Self {
-                self.flags = flags & $mask;
+                self.flags = flags & ($mask).bits();
                 self
             }
 
             /// Force unit access.
             pub fn fua(self, enabled: bool) -> Self {
-                self.flags((self.flags & !0x08) | (u8::from(enabled) << 3))
+                let mut flags = BlockFlags::from_bits_retain(self.flags);
+                flags.set(BlockFlags::FUA, enabled);
+                self.flags(flags.bits())
             }
 
             /// Disable page out.
             pub fn dpo(self, enabled: bool) -> Self {
-                self.flags((self.flags & !0x10) | (u8::from(enabled) << 4))
+                let mut flags = BlockFlags::from_bits_retain(self.flags);
+                flags.set(BlockFlags::DPO, enabled);
+                self.flags(flags.bits())
             }
         }
     };
 }
 
-read_write_flags!(Read10, 0xf8);
-read_write_flags!(Read16, 0xf8);
-read_write_flags!(Write10, 0xfa);
-read_write_flags!(Write16, 0xf8);
+read_write_flags!(Read10, BlockFlags::READ_WRITE);
+read_write_flags!(Read16, BlockFlags::READ_WRITE);
+read_write_flags!(Write10, BlockFlags::READ_WRITE | BlockFlags::FUA_NV);
+read_write_flags!(Write16, BlockFlags::READ_WRITE);
 
 impl XdWriteRead10 {
     pub fn flags(mut self, flags: u8) -> Self {
-        self.flags = flags & 0xf0;
+        self.flags = flags & (BlockFlags::PROTECT | BlockFlags::DPO).bits();
         self
     }
 }

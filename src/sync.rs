@@ -5,7 +5,7 @@
 
 pub(crate) use std::sync::atomic::Ordering;
 #[cfg(not(iscsi_loom))]
-pub(crate) use std::sync::atomic::{AtomicBool, AtomicU32};
+pub(crate) use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 #[cfg(iscsi_loom)]
-pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU32};
+pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};

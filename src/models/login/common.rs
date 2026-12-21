@@ -10,12 +10,30 @@ use anyhow::Result;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 bitflags::bitflags! {
+    /// Type field in the first octet of an initiator session identifier.
+    pub(crate) struct IsidFlags: u8 {
+        const TYPE_MASK = 0b1100_0000;
+        const TYPE_OUI = 0;
+        const TYPE_EN = 0b0100_0000;
+    }
+}
+
+impl IsidFlags {
+    pub(crate) fn apply_to(self, first: &mut u8) {
+        let mut flags = Self::from_bits_retain(*first);
+        flags.remove(Self::TYPE_MASK);
+        flags.insert(self);
+        *first = flags.bits();
+    }
+}
+
+bitflags::bitflags! {
     #[derive(Default, PartialEq)]
     pub struct LoginFlags: u8 {
         /// Transit bit (next stage)
         const TRANSIT = 0x80;
         /// Continue bit (more text)
-        const CONTINUE = 0x40;
+        const CONTINUE = crate::models::common::PduFlags::CONTINUE.bits();
         /// Current Stage bits (bits 3-4)
         const CSG_MASK = 0b0000_1100;
         /// Next Stage bits (bits 0-1)
@@ -43,18 +61,18 @@ impl fmt::Debug for LoginFlags {
             parts.push("CONTINUE");
         }
 
-        match (self.bits() & LoginFlags::CSG_MASK.bits()) >> 2 {
-            0 => {},
-            1 => parts.push("CSG=Operational"),
-            3 => parts.push("CSG=FullFeature"),
-            _ => parts.push("CSG=Unknown"),
+        match Stage::from_bits((self.bits() & LoginFlags::CSG_MASK.bits()) >> 2) {
+            Some(Stage::Security) => {},
+            Some(Stage::Operational) => parts.push("CSG=Operational"),
+            Some(Stage::FullFeature) => parts.push("CSG=FullFeature"),
+            None => parts.push("CSG=Unknown"),
         }
 
-        match self.bits() & LoginFlags::NSG_MASK.bits() {
-            0 => {},
-            1 => parts.push("NSG=Operational"),
-            3 => parts.push("NSG=FullFeature"),
-            _ => parts.push("NSG=Unknown"),
+        match Stage::from_bits(self.bits() & LoginFlags::NSG_MASK.bits()) {
+            Some(Stage::Security) => {},
+            Some(Stage::Operational) => parts.push("NSG=Operational"),
+            Some(Stage::FullFeature) => parts.push("NSG=FullFeature"),
+            None => parts.push("NSG=Unknown"),
         }
 
         write!(f, "LoginFlags({})", parts.join("|"))
@@ -62,7 +80,7 @@ impl fmt::Debug for LoginFlags {
 }
 
 /// Represents the stages of the iSCSI login phase.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(zerocopy::TryFromBytes, Debug, Default, Clone, Copy, PartialEq)]
 #[repr(u8)]
 pub enum Stage {
     /// Security negotiation stage.
@@ -77,12 +95,10 @@ pub enum Stage {
 impl Stage {
     /// Creates a `Stage` from a 2-bit value.
     pub fn from_bits(bits: u8) -> Option<Self> {
-        match bits & 0b11 {
-            0 => Some(Stage::Security),
-            1 => Some(Stage::Operational),
-            3 => Some(Stage::FullFeature),
-            _ => None,
-        }
+        <Self as zerocopy::TryFromBytes>::try_read_from_bytes(&[
+            bits & LoginFlags::NSG_MASK.bits()
+        ])
+        .ok()
     }
 }
 

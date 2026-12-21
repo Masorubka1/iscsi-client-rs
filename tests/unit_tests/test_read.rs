@@ -15,7 +15,7 @@ use bytes::Bytes;
 use hex::FromHex;
 use iscsi_client_rs::{
     cfg::{cli::resolve_config_path, config::Config},
-    client::client::ClientConnection,
+    client::{client::ClientConnection, pool_sessions::Connection},
     control_block::read::build_read10,
     models::{
         command::{
@@ -159,11 +159,13 @@ async fn datain_acknowledges_statsn_only_when_status_is_present() -> Result<()> 
     ] {
         let exp_stat_sn = Arc::new(AtomicU32::new(17));
         let mut ctx = ReadCtx::new(
-            conn.clone(),
+            link(
+                conn.clone(),
+                Arc::new(AtomicU32::new(0)),
+                exp_stat_sn.clone(),
+            ),
             Lun::ZERO,
             &IttGen::default(),
-            Arc::new(AtomicU32::new(0)),
-            exp_stat_sn.clone(),
             0,
             [0; 16],
         );
@@ -239,11 +241,9 @@ async fn read_multiple_sequences(status_in_datain: bool) -> Result<()> {
     let mut cdb = [0; 16];
     build_read10(&mut cdb, 0, 2, 0, 0);
     let mut ctx = ReadCtx::new(
-        conn,
+        Connection::detached(conn, 1, 11),
         Lun::ZERO,
         &IttGen::default(),
-        Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU32::new(11)),
         1024,
         cdb,
     );
@@ -277,11 +277,9 @@ async fn cancelled_read_releases_itt_while_context_is_still_alive() -> Result<()
     let mut cdb = [0; 16];
     build_read10(&mut cdb, 0, 1, 0, 0);
     let mut ctx = ReadCtx::new(
-        conn,
+        Connection::detached(conn, 1, 0),
         Lun::ZERO,
         &IttGen::default(),
-        Arc::new(AtomicU32::new(1)),
-        Arc::new(AtomicU32::new(0)),
         512,
         cdb,
     );
@@ -294,8 +292,88 @@ async fn cancelled_read_releases_itt_while_context_is_still_alive() -> Result<()
         result = timeout(Duration::from_secs(2), peer.read_exact(&mut header)) => { result??; }
     }
     assert_eq!(header[32], 0x28);
-    ctx.conn.graceful_quiesce(Duration::ZERO).await?;
-    assert!(!ctx.conn.is_poisoned());
-    ctx.conn.kill_now();
+    ctx.link.conn.graceful_quiesce(Duration::ZERO).await?;
+    assert!(!ctx.link.conn.is_poisoned());
+    ctx.link.conn.kill_now();
     Ok(())
+}
+
+fn data_in(cfg: &Config, data: &Bytes) -> Result<PduResponse<ScsiDataIn>> {
+    let mut header = ScsiDataIn::default();
+    header.set_data_length_bytes(data.len() as u32);
+    let mut bytes = [0; HEADER_LEN];
+    header.to_bhs_bytes(&mut bytes)?;
+    let mut pdu = PduResponse::<ScsiDataIn>::from_header_slice(bytes, cfg);
+    pdu.parse_with_buff(data)?;
+    Ok(pdu)
+}
+
+#[test]
+fn segmented_read_keeps_views_and_rewinds_only_at_boundaries() -> Result<()> {
+    use iscsi_client_rs::state_machine::read_states::{ReadBuffer, SegmentedBuffer};
+
+    let cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+    let first = Bytes::from(vec![1; 8]);
+    let second = Bytes::from(vec![2; 4]);
+    let mut buffer = SegmentedBuffer::default();
+    buffer.append(data_in(&cfg, &first)?, 12, false)?;
+    buffer.append(data_in(&cfg, &second)?, 12, false)?;
+    assert!(buffer.truncate(9).is_err());
+    assert!(buffer.truncate(13).is_err());
+    assert_eq!(buffer.len(), 12);
+    buffer.truncate(8)?;
+    buffer.append(data_in(&cfg, &second)?, 12, false)?;
+    buffer.append(data_in(&cfg, &Bytes::new())?, 12, true)?;
+    let parts = buffer.finish();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].as_ptr(), first.as_ptr());
+    assert_eq!(parts[1].as_ptr(), second.as_ptr());
+    Ok(())
+}
+
+#[test]
+fn contiguous_read_reuses_storage_for_multiple_pdus() -> Result<()> {
+    use iscsi_client_rs::state_machine::read_states::{ContiguousBuffer, ReadBuffer};
+
+    let cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+    let mut buffer = ContiguousBuffer::with_capacity(8);
+    let original = buffer.as_ptr();
+    for data in [b"abcd", b"efgh"] {
+        let pdu = data_in(&cfg, &Bytes::from_static(data))?;
+        ReadBuffer::append(&mut buffer, pdu, 8, false)?;
+    }
+    assert_eq!(buffer.as_ptr(), original);
+    assert_eq!(buffer.finish(), b"abcdefgh");
+    Ok(())
+}
+
+#[test]
+fn single_pdu_transfers_owned_data_before_separate_status() -> Result<()> {
+    use iscsi_client_rs::state_machine::read_states::{ContiguousBuffer, ReadBuffer};
+
+    let cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+    let payload = Bytes::from(vec![7; 4096]);
+    let original = payload.as_ptr();
+    let pdu = data_in(&cfg, &payload)?;
+    drop(payload);
+    let mut buffer = ContiguousBuffer::default();
+    ReadBuffer::append(&mut buffer, pdu, 4096, false)?;
+    assert_eq!(buffer.as_ptr(), original);
+    assert_eq!(buffer.len(), 4096);
+    Ok(())
+}
+
+/// A detached connection sharing the given counters with the test.
+fn link(
+    conn: std::sync::Arc<ClientConnection>,
+    cmd_sn: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    exp_stat_sn: std::sync::Arc<std::sync::atomic::AtomicU32>,
+) -> std::sync::Arc<iscsi_client_rs::client::pool_sessions::Connection> {
+    std::sync::Arc::new(iscsi_client_rs::client::pool_sessions::Connection {
+        cid: iscsi_client_rs::models::identifiers::Cid::ZERO,
+        conn,
+        cmd_sn,
+        exp_stat_sn,
+        itt_gen: std::sync::Arc::default(),
+    })
 }

@@ -14,7 +14,7 @@ use zerocopy::{
 use crate::{
     client::pdu_connection::FromBytes,
     models::{
-        common::{BasicHeaderSegment, HEADER_LEN, SendingData},
+        common::{BasicHeaderSegment, HEADER_LEN, PduFlags, SendingData},
         data_fromat::ZeroCopyType,
         identifiers::Itt,
         logout::common::RawLogoutResponseCode,
@@ -70,13 +70,13 @@ impl LogoutResponse {
     /// Checks if the Final (F) bit is set.
     #[inline]
     pub fn is_final(&self) -> bool {
-        (self.flags & 0b1000_0000) != 0
+        PduFlags::from_bits_retain(self.flags).contains(PduFlags::FINAL)
     }
 
     /// Sets the Final (F) bit.
     #[inline]
     pub fn set_final(&mut self) {
-        self.flags |= 0b1000_0000;
+        self.flags |= PduFlags::FINAL.bits();
     }
 }
 

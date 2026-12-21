@@ -59,7 +59,7 @@ impl Session {
     ) -> Result<TaskManagementResponseCode> {
         // Drain command submissions, not commands. Existing writes must still
         // answer R2Ts while the target processes the reset (RFC 7143 §4.2.3.3).
-        let _exclusive = self.submission.write().await;
+        let _exclusive = self.submission.reset().await;
         let connection = self.connection(cid)?;
         let request = TaskManagementRequestBuilder::logical_unit_reset(
             lun,
@@ -68,7 +68,7 @@ impl Session {
         let code = self.send_tmf(&connection, request).await?;
         if code == TaskManagementResponseCode::FunctionComplete {
             for entry in self.conns.iter() {
-                entry.conn.pending.complete_reset(lun);
+                entry.value().conn.pending.complete_reset(lun);
             }
         }
         Ok(code)

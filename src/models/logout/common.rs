@@ -6,11 +6,11 @@
 
 use std::fmt;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// iSCSI Logout Reason Code.
-#[derive(Debug, Default, PartialEq, Clone)]
+#[derive(zerocopy::TryFromBytes, Debug, Default, PartialEq, Clone, Copy)]
 #[repr(u8)]
 pub enum LogoutReason {
     /// Close the entire session.
@@ -26,11 +26,7 @@ impl LogoutReason {
     /// Returns the reason code as a `u8`.
     #[inline]
     pub fn as_u8(&self) -> u8 {
-        match self {
-            LogoutReason::CloseSession => 0x00,
-            LogoutReason::CloseConnection => 0x01,
-            LogoutReason::RemoveConnectionForRecovery => 0x02,
-        }
+        *self as u8
     }
 }
 
@@ -38,12 +34,8 @@ impl TryFrom<u8> for LogoutReason {
     type Error = anyhow::Error;
 
     fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            0x00 => LogoutReason::CloseSession,
-            0x01 => LogoutReason::CloseConnection,
-            0x02 => LogoutReason::RemoveConnectionForRecovery,
-            other => bail!("unexpected logout code {other}"),
-        })
+        <Self as zerocopy::TryFromBytes>::try_read_from_bytes(&[value])
+            .map_err(|_| anyhow::anyhow!("unexpected logout code {value}"))
     }
 }
 
@@ -128,7 +120,7 @@ impl From<&LogoutReason> for RawLogoutReason {
 }
 
 /// iSCSI Logout Response Code.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(zerocopy::TryFromBytes, Debug, Default, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
 pub enum LogoutResponseCode {
     /// Connection or session closed successfully.
@@ -146,12 +138,7 @@ impl LogoutResponseCode {
     /// Returns the response code as a `u8`.
     #[inline]
     pub fn as_u8(&self) -> u8 {
-        match self {
-            LogoutResponseCode::Success => 0x00,
-            LogoutResponseCode::CidNotFound => 0x01,
-            LogoutResponseCode::RecoveryNotSupported => 0x02,
-            LogoutResponseCode::CleanupFailed => 0x03,
-        }
+        *self as u8
     }
 }
 
@@ -159,13 +146,8 @@ impl TryFrom<u8> for LogoutResponseCode {
     type Error = anyhow::Error;
 
     fn try_from(v: u8) -> Result<Self> {
-        Ok(match v {
-            0x00 => LogoutResponseCode::Success,
-            0x01 => LogoutResponseCode::CidNotFound,
-            0x02 => LogoutResponseCode::RecoveryNotSupported,
-            0x03 => LogoutResponseCode::CleanupFailed,
-            other => bail!("invalid LogoutResponseCode: {other:#04x}"),
-        })
+        <Self as zerocopy::TryFromBytes>::try_read_from_bytes(&[v])
+            .map_err(|_| anyhow::anyhow!("invalid LogoutResponseCode: {v:#04x}"))
     }
 }
 

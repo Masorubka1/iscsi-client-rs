@@ -12,7 +12,7 @@ use zerocopy::{
 use crate::{
     client::pdu_connection::FromBytes,
     models::{
-        common::{BasicHeaderSegment, HEADER_LEN, SendingData},
+        common::{BasicHeaderSegment, HEADER_LEN, PduFlags, SendingData},
         data_fromat::ZeroCopyType,
         identifiers::Itt,
         opcode::{BhsOpcode, Opcode, RawBhsOpcode},
@@ -20,33 +20,25 @@ use crate::{
 };
 
 /// Target result for a task management function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(zerocopy::TryFromBytes, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum TaskManagementResponseCode {
-    FunctionComplete,
-    TaskDoesNotExist,
-    LunDoesNotExist,
-    TaskStillAllegiant,
-    FailoverNotSupported,
-    FunctionNotSupported,
-    FunctionNotAuthorized,
-    FunctionRejected,
+    FunctionComplete = 0,
+    TaskDoesNotExist = 1,
+    LunDoesNotExist = 2,
+    TaskStillAllegiant = 3,
+    FailoverNotSupported = 4,
+    FunctionNotSupported = 5,
+    FunctionNotAuthorized = 6,
+    FunctionRejected = 255,
 }
 
 impl TryFrom<u8> for TaskManagementResponseCode {
     type Error = anyhow::Error;
 
     fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            0 => Self::FunctionComplete,
-            1 => Self::TaskDoesNotExist,
-            2 => Self::LunDoesNotExist,
-            3 => Self::TaskStillAllegiant,
-            4 => Self::FailoverNotSupported,
-            5 => Self::FunctionNotSupported,
-            6 => Self::FunctionNotAuthorized,
-            255 => Self::FunctionRejected,
-            _ => bail!("unknown TMF response code {value}"),
-        })
+        <Self as zerocopy::TryFromBytes>::try_read_from_bytes(&[value])
+            .map_err(|_| anyhow::anyhow!("unknown TMF response code {value}"))
     }
 }
 
@@ -70,8 +62,6 @@ pub struct TaskManagementResponse {
 }
 
 impl TaskManagementResponse {
-    const FINAL: u8 = 0x80;
-
     pub fn response_code(&self) -> Result<TaskManagementResponseCode> {
         self.response.try_into()
     }
@@ -103,11 +93,11 @@ impl TaskManagementResponse {
 
 impl SendingData for TaskManagementResponse {
     fn get_final_bit(&self) -> bool {
-        self.flags & Self::FINAL != 0
+        PduFlags::from_bits_retain(self.flags).contains(PduFlags::FINAL)
     }
 
     fn set_final_bit(&mut self) {
-        self.flags |= Self::FINAL;
+        self.flags |= PduFlags::FINAL.bits();
     }
 
     fn get_continue_bit(&self) -> bool {

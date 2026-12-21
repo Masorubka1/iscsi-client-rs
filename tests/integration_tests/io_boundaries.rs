@@ -5,7 +5,6 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::logger::init_logger,
     client::pool_sessions::Pool,
     models::identifiers::Cid,
     scsi_cdb::{
@@ -16,14 +15,12 @@ use iscsi_client_rs::{
 };
 use serial_test::serial;
 
-use crate::integration_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn io_around_negotiated_segment_boundaries() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
     let cfg = Arc::new(load_config()?);
     let pool = Pool::new(&cfg);
 
@@ -66,6 +63,7 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
     }
 
     let mut lba = 20_000u32;
+    let mut segments = Vec::new();
     for blocks in block_counts {
         anyhow::ensure!(blocks <= u16::MAX as usize);
         let byte_len = blocks * block_size;
@@ -75,7 +73,7 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
 
         pool.execute_with_ctx(tsih, Cid::ZERO, |env| {
             let cdb = Write10::new(lba, blocks as u16).build();
-            WriteCtx::from_execute_env(env, lun, cdb, payload.clone())
+            WriteCtx::from_slice(env, lun, cdb, &payload)
         })
         .await
         .with_context(|| format!("WRITE boundary blocks={blocks}"))?;
@@ -88,6 +86,33 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
             .await
             .with_context(|| format!("READ boundary blocks={blocks}"))?;
         assert_eq!(read.data, payload, "boundary payload mismatch");
+        let mut previous = read.data;
+        previous.fill(0xa5);
+        let repeated = pool
+            .execute_with_ctx(tsih, Cid::ZERO, |env| {
+                let cdb = Read10::new(lba, blocks as u16).build();
+                ReadCtx::from_execute_env(env, lun, byte_len as u32, cdb)
+                    .with_buffer(std::mem::take(&mut previous))
+            })
+            .await?;
+        assert_eq!(repeated.data, payload, "recycled READ mismatch");
+        let segmented = pool
+            .execute_with_ctx(tsih, Cid::ZERO, |env| {
+                let cdb = Read10::new(lba, blocks as u16).build();
+                ReadCtx::from_execute_env(env, lun, byte_len as u32, cdb)
+                    .segmented()
+                    .with_buffer(std::mem::take(&mut segments))
+            })
+            .await?;
+        assert!(
+            segmented
+                .data
+                .iter()
+                .flat_map(|part| part.iter())
+                .eq(payload.iter()),
+            "segmented READ mismatch for {blocks} blocks"
+        );
+        segments = segmented.data;
         lba += blocks as u32 + 8;
     }
 
@@ -97,7 +122,7 @@ async fn io_around_negotiated_segment_boundaries() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn read_larger_than_negotiated_max_burst() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
     let cfg = load_config()?;
     let pool = Pool::new(&cfg);
     let conn = connect_cfg(&cfg).await?;

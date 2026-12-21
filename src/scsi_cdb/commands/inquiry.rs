@@ -2,7 +2,7 @@
 // Copyright (C) 2012-2025 Andrei Maltsev
 // Layouts adapted from Microsoft OpenVMM (MIT, see LICENSE-OpenVMM).
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use zerocopy::byteorder::big_endian::{U16, U32};
 
 /// Common VPD page codes (subset).
@@ -12,7 +12,7 @@ use zerocopy::byteorder::big_endian::{U16, U32};
 /// beyond the standard INQUIRY data. Each page provides different details
 /// about the SCSI device capabilities and characteristics.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(zerocopy::TryFromBytes, Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VpdPage {
     /// List of supported VPD pages (0x00)
     SupportedPages = 0x00,
@@ -42,20 +42,16 @@ impl TryFrom<u8> for VpdPage {
 
     #[inline]
     fn try_from(v: u8) -> Result<Self> {
-        use VpdPage::*;
-        Ok(match v {
-            0x00 => SupportedPages,
-            0x80 => UnitSerial,
-            0x83 => DeviceId,
-            0x86 => ExtendedInquiry,
-            0xB0 => BlockLimits,
-            0xB1 => BlockDeviceCharacteristics,
-            0xB2 => LbProvisioning,
-            _ => bail!("invalid vpd page: {v}"),
-        })
+        <Self as zerocopy::TryFromBytes>::try_read_from_bytes(&[v])
+            .map_err(|_| anyhow::anyhow!("invalid vpd page: {v}"))
     }
 }
 
+bitflags::bitflags! {
+    struct InquiryRequestFlags: u8 {
+        const ENABLE_VPD = 1;
+    }
+}
 
 command!(Inquiry,6,0x12,{ flags:u8, page_code:u8, allocation_length:U16 });
 
@@ -72,7 +68,7 @@ impl Inquiry {
 
     pub fn vpd(page: VpdPage, allocation_length: u16) -> Self {
         Self {
-            flags: 1,
+            flags: InquiryRequestFlags::ENABLE_VPD.bits(),
             page_code: page.into(),
             ..Self::standard(allocation_length)
         }
@@ -88,7 +84,6 @@ pub mod select_report {
     /// All logical unit addresses (excluding well known) — commonly used.
     pub const ALL_MAPPED: u8 = 0x02;
 }
-
 
 command!(ReportLuns,12,0xa0,{
     reserved:u8, select:u8, reserved2:[u8;3], allocation_length:U32, reserved3:u8,

@@ -23,6 +23,7 @@ use crate::{
             common::Stage,
             request::{LoginRequest, LoginRequestBuilder},
             response::LoginResponse,
+            status::StatusDetail,
         },
     },
     state_machine::{
@@ -139,7 +140,12 @@ pub(super) async fn login_request(
         .login(&ctx.conn, header.get_initiator_task_tag(), pdu)
         .await?;
     let header = response.header_view()?;
-    if header.status_class.raw() != 0 || header.status_detail.raw() != 0 {
+    if !matches!(
+        header
+            .status_detail
+            .decode_with_class(header.status_class.decode()),
+        Ok(StatusDetail::Success(_))
+    ) {
         bail!(
             "login rejected with status {:?}/{:?}",
             header.status_class,

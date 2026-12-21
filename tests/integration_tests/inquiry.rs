@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::{config::Config, logger::init_logger},
+    cfg::config::Config,
     client::pool_sessions::Pool,
     scsi_cdb::{
         Inquiry, RequestSense, VpdPage,
@@ -21,13 +21,11 @@ use iscsi_client_rs::{
     state_machine::{read_states::ReadCtx, tur_states::TurCtx},
 };
 
-use crate::integration_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 #[tokio::test]
 async fn login_tur_sense_inquiry_vpd() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     // --- Pool + connect + login ---
     let cfg: Arc<Config> = Arc::new(load_config()?);

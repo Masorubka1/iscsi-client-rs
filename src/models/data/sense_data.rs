@@ -14,6 +14,44 @@ use crate::models::data::Entry;
 /// The minimum length of a fixed-format sense data structure.
 pub const FIXED_MIN_LEN: usize = 18;
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum SenseFormat {
+    CurrentFixed = 0x70,
+    DeferredFixed = 0x71,
+    CurrentDescriptor = 0x72,
+    DeferredDescriptor = 0x73,
+}
+
+bitflags::bitflags! {
+    struct SenseResponseFlags: u8 {
+        const VALID = 1 << 7;
+        const CODE = !Self::VALID.bits();
+    }
+}
+
+impl SenseFormat {
+    fn decode(byte: u8) -> Option<Self> {
+        [
+            Self::CurrentFixed,
+            Self::DeferredFixed,
+            Self::CurrentDescriptor,
+            Self::DeferredDescriptor,
+        ]
+        .into_iter()
+        .find(|format| *format as u8 == byte & SenseResponseFlags::CODE.bits())
+    }
+}
+
+bitflags::bitflags! {
+    struct SenseFlags: u8 {
+        const FILEMARK = 1 << 7;
+        const EOM = 1 << 6;
+        const ILI = 1 << 5;
+        const KEY = 0x0f;
+    }
+}
+
 /// Represents SCSI Sense Data, providing detailed error information.
 #[repr(C)]
 #[derive(Default, PartialEq)]
@@ -49,14 +87,10 @@ impl SenseData {
             return Err(anyhow!("sense buffer too small: {}", buf.len()));
         }
 
-        let sense = if buf.len() >= 3 {
-            let maybe_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-            let rc = buf[2] & 0x7F;
-            if maybe_len + 2 == buf.len() && matches!(rc, 0x70..=0x73) {
-                &buf[2..]
-            } else {
-                buf
-            }
+        let maybe_len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+        let sense = if maybe_len + 2 == buf.len() && SenseFormat::decode(buf[2]).is_some()
+        {
+            &buf[2..]
         } else {
             buf
         };
@@ -68,30 +102,34 @@ impl SenseData {
             ));
         }
 
-        let response_code = sense[0] & 0x7F;
-
-        match response_code {
-            0x70 | 0x71 => Self::parse_fixed(sense),
-            0x72 | 0x73 => Err(anyhow!(
-                "descriptor-format sense (0x{:02x}) is not supported yet",
-                response_code
-            )),
-            other => Err(anyhow!("unknown sense response code 0x{:02x}", other)),
+        let format = SenseFormat::decode(sense[0]).ok_or_else(|| {
+            anyhow!(
+                "unknown sense response code 0x{:02x}",
+                sense[0] & SenseResponseFlags::CODE.bits()
+            )
+        })?;
+        match format {
+            SenseFormat::CurrentFixed | SenseFormat::DeferredFixed => {
+                Self::parse_fixed(sense, format)
+            },
+            SenseFormat::CurrentDescriptor | SenseFormat::DeferredDescriptor => {
+                Err(anyhow!(
+                    "descriptor-format sense (0x{:02x}) is not supported yet",
+                    format as u8
+                ))
+            },
         }
     }
 
-    fn parse_fixed(sense: &[u8]) -> Result<Self> {
-        if sense.len() < FIXED_MIN_LEN {
-            return Err(anyhow!("fixed sense too small: {}", sense.len()));
-        }
-
-        let valid = sense[0] & 0x80 != 0;
-        let response_code = sense[0] & 0x7F;
-
-        let filemark = sense[2] & 0x80 != 0;
-        let eom = sense[2] & 0x40 != 0;
-        let ili = sense[2] & 0x20 != 0;
-        let sense_key = sense[2] & 0x0F;
+    fn parse_fixed(sense: &[u8], format: SenseFormat) -> Result<Self> {
+        let valid = SenseResponseFlags::from_bits_retain(sense[0])
+            .contains(SenseResponseFlags::VALID);
+        let response_code = format as u8;
+        let flags = SenseFlags::from_bits_retain(sense[2]);
+        let filemark = flags.contains(SenseFlags::FILEMARK);
+        let eom = flags.contains(SenseFlags::EOM);
+        let ili = flags.contains(SenseFlags::ILI);
+        let sense_key = (flags & SenseFlags::KEY).bits();
 
         let information = u32::from_be_bytes(
             sense[3..7]

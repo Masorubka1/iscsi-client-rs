@@ -31,16 +31,17 @@ fn abort_cannot_cancel_reused_itt() {
 fn cmd_sn_wraps_in_submission_order() {
     loom::model(|| {
         let next = Arc::new(AtomicU32::new(u32::MAX));
-        let gate = Arc::new(Mutex::new(()));
+
         let wire = Arc::new(Mutex::new(Vec::new()));
         let submit = || {
             let next = next.clone();
-            let gate = gate.clone();
+
             let wire = wire.clone();
             thread::spawn(move || {
-                let command = Submission::new(gate.lock().expect("gate"), &next);
+                let mut command = Submission::new(wire.lock().expect("writer"), &next);
                 thread::yield_now();
-                wire.lock().expect("wire").push(command.cmd_sn);
+                let serial = command.cmd_sn;
+                command.writer().push(serial);
             })
         };
         let a = submit();
@@ -48,5 +49,35 @@ fn cmd_sn_wraps_in_submission_order() {
         a.join().expect("first");
         b.join().expect("second");
         assert_eq!(*wire.lock().expect("wire"), [u32::MAX, 0]);
+    });
+}
+
+#[test]
+fn captured_abort_prevents_token_reuse() {
+    loom::model(|| {
+        let route = RequestToken::default();
+        let receiver = route.clone();
+        let task = route.clone();
+        let abort = thread::spawn(move || task.abort());
+        assert!(!route.reusable());
+        abort.join().expect("abort");
+        assert!(receiver.aborted());
+        assert!(!route.reusable());
+    });
+}
+
+#[test]
+fn recycled_command_is_hidden_until_sent() {
+    loom::model(|| {
+        let route = RequestToken::default();
+        let receiver = route.clone();
+        route.mark_sent();
+        assert!(receiver.sent());
+        assert!(route.reusable());
+        route.reset();
+        assert!(!receiver.sent());
+        let writer = thread::spawn(move || receiver.mark_sent());
+        writer.join().expect("sent");
+        assert!(route.sent());
     });
 }

@@ -32,3 +32,4 @@ pub mod snack;
 pub mod task_management;
 /// Defines the structures for Text PDUs.
 pub mod text;
+mod wire;

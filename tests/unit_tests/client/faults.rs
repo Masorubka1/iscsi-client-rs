@@ -129,3 +129,25 @@ async fn invalid_header_digest_poisons_connection() -> Result<()> {
 async fn invalid_data_digest_poisons_connection() -> Result<()> {
     assert_invalid_digest(b"ping", "DataDigest mismatch").await
 }
+
+#[tokio::test]
+async fn parent_cancellation_wakes_idle_reader_and_pending_request() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cfg = Config::load_from_file(PLAIN)?;
+    cfg.login.transport.target_address = listener.local_addr()?.to_string();
+    cfg.runtime.timeout_connection = Duration::from_secs(30);
+    let parent = CancellationToken::new();
+    let conn = ClientConnection::connect(cfg, parent.clone()).await?;
+    let (_peer, _) = listener.accept().await?;
+    let mut pending = conn.pending.register(Default::default())?;
+    tokio::task::yield_now().await;
+    parent.cancel();
+    assert!(
+        timeout(Duration::from_secs(1), pending.recv())
+            .await?
+            .is_err()
+    );
+    wait_until_poisoned(&conn).await?;
+    assert!(conn.ensure_writable().is_err());
+    Ok(())
+}

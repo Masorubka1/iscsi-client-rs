@@ -6,7 +6,7 @@
 use std::sync::{Arc, atomic::AtomicU32};
 
 use anyhow::{Context, Result, ensure};
-use dashmap::DashMap;
+use crossbeam_skiplist::SkipMap;
 
 use super::{Pool, Session};
 use crate::{
@@ -65,14 +65,14 @@ impl Pool {
 
         let sess = self
             .sessions
-            .entry(tsih)
-            .or_insert_with(|| {
+            .get_or_insert_with(tsih, || {
                 Arc::new(Session {
                     erl1: conn.erl1(),
                     tsih,
                     isid,
                     target_name,
-                    conns: DashMap::with_capacity(self.max_connections as usize),
+                    conns: SkipMap::new(),
+                    attaching: SkipMap::new(),
                     submission: Default::default(),
                     cmd_sn: Arc::new(AtomicU32::new(hdr.exp_cmd_sn.get())),
                     cancel: self.cancel.clone(),
@@ -83,6 +83,7 @@ impl Pool {
                     )),
                 })
             })
+            .value()
             .clone();
 
         sess.insert_connection(cid, conn, hdr.stat_sn.get())?;

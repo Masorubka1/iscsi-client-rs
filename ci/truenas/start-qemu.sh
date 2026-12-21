@@ -124,11 +124,16 @@ start_vm() {
     cdrom_args=(-boot order=c)
   fi
 
+  if [[ ${ISCSI_BENCH_TAP:-} == 1 && $QEMU_ACCEL == kvm ]]; then
+    bash ci/bench-kvm.sh
+  fi
+  local cores=4
+  if [[ ${ISCSI_BENCH_TAP:-} == 1 ]]; then cores=2; fi
   qemu-system-x86_64 \
     -accel "${QEMU_ACCEL}" \
     -m 8192 \
     -cpu "${QEMU_CPU}" \
-    -smp 4 \
+    -smp "$cores" \
     -display none \
     -daemonize \
     -pidfile "${PID_FILE}" \

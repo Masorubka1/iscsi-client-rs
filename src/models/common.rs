@@ -13,8 +13,15 @@ use crate::models::opcode::BhsOpcode;
 /// The fixed length of the Basic Header Segment (BHS) in bytes.
 pub const HEADER_LEN: usize = 48;
 
-pub use crate::models::identifiers::Itt;
+bitflags::bitflags! {
+    /// Fragmentation flags shared by PDUs that use the F and C bits.
+    pub(crate) struct PduFlags: u8 {
+        const FINAL = 1 << 7;
+        const CONTINUE = 1 << 6;
+    }
+}
 
+pub use crate::models::identifiers::Itt;
 
 /// Common helper-trait for PDUs that may be fragmented into several
 /// wire-frames (RFC 7143 ― "F"/"C" bits).

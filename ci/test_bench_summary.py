@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from bench_summary import cell, load, render
+from bench_summary import cell, compare_fio, load, render
 
 
 class SummaryTests(unittest.TestCase):
@@ -54,3 +54,18 @@ class SummaryTests(unittest.TestCase):
             path.write_text(path.read_text().rsplit("lio-plain", 1)[0])
             with self.assertRaises(ValueError):
                 load(tmp)
+
+    def test_fio_matches_only_equivalent_workloads(self):
+        row = dict(block_bytes="512", mode="full", trial_seconds="180", mib_s=80)
+        samples = {
+            ("read", 4096, 8, "lio-plain"): row,
+            ("read_verified", 4096, 8, "lio-plain"): row,
+            ("fio_read", 4096, 8, "lio-plain"): dict(row, mib_s=100),
+            ("write", 4096, 8, "lio-plain"): row,
+            ("fio_write", 4096, 8, "lio-plain"): dict(row, block_bytes="4096"),
+        }
+        output = io.StringIO()
+        with redirect_stdout(output):
+            compare_fio(samples)
+        self.assertIn("| lio-plain | READ | 4 | 8 | 80.00 | 100.00 | -20.0% |", output.getvalue())
+        self.assertEqual(output.getvalue().count("| lio-plain |"), 1)
