@@ -42,7 +42,7 @@ bitflags = "2.13.0"
 base64 = "0.23.1"
 ctutils = "0.4.5"
 md-5 = "0.11.0"
-serde-saphyr = { version = "2.1.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
 rand = "0.10.0"
 simd-json = "0.19.0"
 tracing = "0.1.44"
