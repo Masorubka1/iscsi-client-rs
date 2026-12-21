@@ -13,7 +13,10 @@ use std::fmt::{self, Write};
 use anyhow::bail;
 use rand::RngExt;
 
-use crate::sync::{AtomicU32, Ordering};
+use crate::{
+    models::login::common::IsidFlags,
+    sync::{AtomicU32, AtomicU64, Ordering},
+};
 
 // ── Initiator Session Identifier (ISID) ─────────────────────────────────────
 
@@ -22,19 +25,27 @@ use crate::sync::{AtomicU32, Ordering};
 pub struct Isid([u8; 6]);
 
 impl Isid {
+    fn random_with_type(kind: IsidFlags) -> Self {
+        let mut raw = [0; 6];
+        rand::rng().fill(&mut raw);
+        kind.apply_to(&mut raw[0]);
+        Self(raw)
+    }
+
+    pub(crate) fn for_discovery() -> Self {
+        Self::random_with_type(IsidFlags::TYPE_EN)
+    }
+
     /// Generates a random RFC-compatible ISID and its lowercase hexadecimal
     /// representation.
     pub fn generate() -> (Self, String) {
-        let mut raw = [0u8; 6];
-        rand::rng().fill(&mut raw);
-        raw[0] &= 0x3f;
-
+        let isid = Self::random_with_type(IsidFlags::TYPE_OUI);
         let mut hex = String::with_capacity(12);
-        for byte in raw {
+        for byte in isid.0 {
             write!(&mut hex, "{byte:02x}").expect("writing to String cannot fail");
         }
 
-        (Self::new(raw), hex)
+        (isid, hex)
     }
 
     /// Creates an ISID from its six-byte wire representation.
@@ -331,44 +342,134 @@ impl fmt::Display for StatSn {
 
 // ── Atomic ITT generator ────────────────────────────────────────────────────
 
+/// Tags a leased generator takes from its parent at a time.
+#[cfg(not(iscsi_loom))]
+const ITT_BLOCK: u32 = 256;
+#[cfg(iscsi_loom)]
+const ITT_BLOCK: u32 = 2;
+
 /// Thread-safe generator for unique initiator task tags.
+///
+/// A session owns one root generator. Each connection leases blocks of tags
+/// from it ([`IttGen::lease`]), so the shared counter is touched once per
+/// block instead of once per command. Blocks never overlap, so tags stay
+/// unique across the whole session.
 #[derive(Debug, Default)]
-pub struct IttGen(AtomicU32);
+pub struct IttGen {
+    /// Root: the next tag to hand out.
+    next: AtomicU32,
+    lease: Option<Lease>,
+}
+
+#[derive(Debug)]
+struct Lease {
+    parent: std::sync::Arc<IttGen>,
+    /// Current block: low word is the next tag, high word the exclusive end.
+    /// Empty when they are equal.
+    window: AtomicU64,
+}
+
+const fn pack(next: u32, end: u32) -> u64 {
+    (end as u64) << 32 | next as u64
+}
+
+const fn unpack(window: u64) -> (u32, u32) {
+    (window as u32, (window >> 32) as u32)
+}
 
 impl IttGen {
     /// Creates a generator whose first returned tag is `start`.
     #[inline]
     pub fn new(start: Itt) -> Self {
-        Self(AtomicU32::new(start.get()))
+        Self {
+            next: AtomicU32::new(start.get()),
+            lease: None,
+        }
+    }
+
+    /// Creates a generator that hands out blocks reserved from `parent`.
+    pub fn lease(parent: std::sync::Arc<Self>) -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            lease: Some(Lease {
+                parent,
+                window: AtomicU64::new(pack(0, 0)),
+            }),
+        }
     }
 
     /// Atomically fetch the current value and advance to the next valid ITT.
     #[inline]
     pub fn fetch_inc(&self) -> Itt {
+        let tag = match &self.lease {
+            None => self.reserve(1),
+            Some(lease) => lease.fetch_inc(),
+        };
+        Itt::new(tag).expect("Stored reserved ITT in generator")
+    }
+
+    /// Reserve `count` consecutive tags and return the first. A run never
+    /// contains `Itt::RESERVED`; it restarts at zero instead.
+    fn reserve(&self, count: u32) -> u32 {
         // Use the same CAS loop with std and Loom atomics. Loom does not expose
         // std's newer try_update API.
-        let mut curr = self.0.load(Ordering::SeqCst);
+        let mut curr = self.next.load(Ordering::SeqCst);
         loop {
-            let next = curr.wrapping_add(1);
+            let first = if curr > Itt::RESERVED - count {
+                0
+            } else {
+                curr
+            };
+            let next = first + count;
             let next = if next == Itt::RESERVED { 0 } else { next };
-            match self.0.compare_exchange_weak(
+            match self.next.compare_exchange_weak(
                 curr,
                 next,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
-                Ok(_) => {
-                    return Itt::new(curr).expect("Stored reserved ITT in generator");
-                },
+                Ok(_) => return first,
                 Err(actual) => curr = actual,
             }
         }
     }
 
     #[inline]
-    /// Returns the current tag without incrementing the generator.
+    /// Returns the current tag without incrementing the generator. For a
+    /// leased generator this is the next tag of its current block.
     pub fn load(&self) -> Itt {
-        Itt::new(self.0.load(Ordering::SeqCst)).expect("Failed to increase itt")
+        let tag = match &self.lease {
+            None => self.next.load(Ordering::SeqCst),
+            Some(lease) => unpack(lease.window.load(Ordering::SeqCst)).0,
+        };
+        Itt::new(tag).expect("Failed to increase itt")
+    }
+}
+
+impl Lease {
+    fn fetch_inc(&self) -> u32 {
+        let mut window = self.window.load(Ordering::Acquire);
+        loop {
+            let (next, end) = unpack(window);
+            let (tag, update) = if next != end {
+                (next, pack(next + 1, end))
+            } else {
+                let first = self.parent.reserve(ITT_BLOCK);
+                (first, pack(first + 1, first + ITT_BLOCK))
+            };
+            // If another thread refilled first, the block just reserved is
+            // simply skipped: tags are plentiful, uniqueness is what matters.
+            // A strong CAS avoids wasting blocks on spurious failures.
+            match self.window.compare_exchange(
+                window,
+                update,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return tag,
+                Err(actual) => window = actual,
+            }
+        }
     }
 }
 

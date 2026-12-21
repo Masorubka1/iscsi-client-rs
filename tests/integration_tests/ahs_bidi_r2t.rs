@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::{config::AuthConfig, logger::init_logger},
+    cfg::config::AuthConfig,
     client::pool_sessions::Pool,
     control_block::xdwrite_read::build_xdwrite_read10,
     models::{
@@ -19,9 +19,7 @@ use iscsi_client_rs::{
 };
 use serial_test::serial;
 
-use crate::internal_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::internal_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 /// Build the 8-byte BidirectionalInitialR2T AHS (RFC 7146 § 4).
 ///
@@ -48,7 +46,7 @@ fn build_bidi_r2t_ahs(read_transfer_length: u32) -> [u8; 8] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn xdwrite_read_with_bidi_ahs() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     let cfg = Arc::new(load_config()?);
     if !matches!(cfg.login.auth, AuthConfig::None) {

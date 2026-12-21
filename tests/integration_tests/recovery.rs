@@ -5,10 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::{
-        config::{Config, login_keys_operational},
-        logger::init_logger,
-    },
+    cfg::config::{Config, login_keys_operational},
     client::{client::ClientConnection, pool_sessions::Pool},
     models::{
         common::{BasicHeaderSegment, HEADER_LEN},
@@ -32,7 +29,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::integration_tests::common::{test_isid, test_path};
+use crate::integration_tests::common::test_isid;
 
 const TEST_TSIH: Tsih = Tsih::new(0x0200);
 
@@ -180,7 +177,7 @@ async fn serve_recovery_target(listener: TcpListener, cfg: Config) -> Result<()>
 #[tokio::test]
 #[serial]
 async fn poisoned_connection_is_recreated_after_timeout() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -201,9 +198,11 @@ async fn poisoned_connection_is_recreated_after_timeout() -> Result<()> {
         .sessions
         .get(&tsih)
         .context("missing session after login")?
+        .value()
         .conns
         .get(&Cid::ZERO)
         .context("missing CID=0 after login")?
+        .value()
         .conn
         .clone();
 
@@ -217,9 +216,11 @@ async fn poisoned_connection_is_recreated_after_timeout() -> Result<()> {
         .sessions
         .get(&tsih)
         .context("missing session after recovery")?
+        .value()
         .conns
         .get(&Cid::ZERO)
         .context("missing CID=0 after recovery")?
+        .value()
         .conn
         .clone();
 

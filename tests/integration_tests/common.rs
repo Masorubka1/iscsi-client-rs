@@ -11,6 +11,11 @@ use iscsi_client_rs::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub fn init_test_logger() {
+    #[cfg(feature = "logger")]
+    let _ = iscsi_client_rs::cfg::logger::init_logger(&test_path());
+}
+
 pub fn test_path() -> String {
     std::env::var("TEST_CONFIG").unwrap_or_else(|_| "tests/config.yaml".into())
 }

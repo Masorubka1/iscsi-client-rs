@@ -4,17 +4,15 @@
 use std::{
     fmt::Debug,
     fs,
-    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Context;
 use fastrace::collector::{Config, ConsoleReporter};
 use serde::{Deserialize, Serialize};
 use simd_json::{json, value::owned::Object as JsonObject};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{self, fs::File, io::AsyncWriteExt};
 use tracing::{Event, Subscriber, span};
 use tracing_appender::{
     non_blocking::WorkerGuard,
@@ -374,41 +372,4 @@ fn make_writer(cfg: &LogConfig) -> anyhow::Result<(BoxMakeWriter, WorkerGuard)> 
             (BoxMakeWriter::new(w), g)
         },
     })
-}
-
-/// Trait for objects that can be logged to files
-///
-/// Provides functionality for saving content to log files with customizable
-/// naming and asynchronous file operations.
-pub trait LoggableToFile {
-    fn get_name() -> &'static str {
-        "unknown"
-    }
-
-    fn save_to_file(
-        file_name: &str,
-        content: &str,
-    ) -> impl Future<Output = Result<()>> + Send {
-        perform_save_to_file(file_name, content)
-    }
-}
-
-pub async fn perform_save_to_file<P: AsRef<Path>, C: AsRef<[u8]>>(
-    file_name: P,
-    content: C,
-) -> Result<()> {
-    if let Some(parent_dir) = file_name.as_ref().parent() {
-        tokio::fs::create_dir_all(parent_dir)
-            .await
-            .context("Failed to create directory for the file")?;
-    }
-
-    let mut file = File::create(&file_name)
-        .await
-        .context("Failed to create file")?;
-    file.write_all(content.as_ref())
-        .await
-        .context("Failed to write content to file")?;
-
-    Ok(())
 }

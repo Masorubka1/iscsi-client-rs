@@ -5,7 +5,7 @@ use std::{collections::HashMap, env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use iscsi_client_rs::{
-    cfg::{config::Config, logger::init_logger},
+    cfg::config::Config,
     client::{client::ClientConnection, common::RawPdu, pdu_connection::FromBytes},
     models::{
         command::{request::ScsiCommandRequest, response::ScsiCommandResponse},
@@ -43,7 +43,8 @@ pub fn load_config() -> Result<Config> {
 #[allow(dead_code)]
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _lg = init_logger("tests/config_logger.yaml").ok();
+    #[cfg(feature = "logger")]
+    let _lg = iscsi_client_rs::cfg::logger::init_logger("tests/config_logger.yaml").ok();
 
     let listen =
         std::env::var("MAPPER_LISTEN").unwrap_or_else(|_| "127.0.0.1:36260".into());

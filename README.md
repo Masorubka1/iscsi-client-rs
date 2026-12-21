@@ -17,6 +17,10 @@ Pure-Rust iSCSI initiator library for TCP targets. It builds/parses PDUs, perfor
 * Multi-connection sessions and connection recovery
 * No C dependencies
 
+The client emits tracing events without installing a subscriber. Enable
+`features = ["logger"]` to use `cfg::logger::init_logger`. This optional
+subscriber pulls in `sharded-slab`.
+
 ## Important
 
 All SCSI I/O must go through `Pool::execute_with_ctx(...)`. The raw
@@ -104,6 +108,31 @@ the builder. After consuming the result, set `previous = out.data`.
 The connection can reuse up to 32 matching frames (4–256 KiB plus digests).
 Concurrent requests may exchange buffers. Larger multi-segment reads can
 reuse the vector to assemble the result. The benchmark uses this option.
+
+For a READ that spans multiple Data-In PDUs, use `.segmented()` to avoid
+copying them into one contiguous vector. The result owns ordered
+`bytes::Bytes` views of verified payloads, excluding padding and digests.
+Each view keeps its receive allocation alive. The default READ still
+returns a contiguous `Vec<u8>`. Passing the previous segmented result to
+`.with_buffer()` reuses the vector and offers exclusively owned frames to
+the same bounded connection pool. Cloned segments remain valid and are
+skipped without copying.
+
+```rust
+// Keep one vector per worker across requests.
+let mut previous = Vec::new();
+for cdb in commands {
+    let out = session.execute_with_ctx(Cid::ZERO, |env| {
+        ReadCtx::from_execute_env(env, lun, read_len, cdb)
+            .segmented()
+            .with_buffer(std::mem::take(&mut previous))
+    }).await?;
+    for segment in &out.data {
+        consume(segment);
+    }
+    previous = out.data;
+}
+```
 
 ```rust
 use iscsi_client_rs::{
@@ -258,20 +287,26 @@ RUSTFLAGS="--cfg iscsi_loom" CARGO_TARGET_DIR=target/loom \
 
 The models exercise ITT allocation, connection poisoning, ordered CmdSN
 submission, abort after ITT reuse, StatSN wraparound, duplicate status and
-shared recovery probes. Loom replaces the locks and atomics in these models.
-TCP, Tokio scheduling and DashMap are covered separately by integration tests.
+shared recovery probes. Loom models the atomic operations in the status
+window, including slot reuse. The reader owns the receipt and retry maps.
+Incoming replies use the 32-bit ITT as a direct index. The low byte selects
+one of 256 roots. Collisions use up to three more byte-indexed pages.
+Only registration and removal copy affected pages. Each local handle also
+carries a 64-bit generation so a stale drop or abort cannot remove a new
+registration of the same ITT. The generation is local and is never sent
+to the target.
 
 ### Benchmarking
 
 Run `bash ci/bench.sh` for a short smoke test with Docker. It creates a
 private 128 MiB TGT disk on a random loopback port and removes it on exit.
 Use `ISCSI_BENCH_FULL=1 bash ci/bench.sh` for the timed client suite
-(about 4 hours 5 minutes). Both overwrite the first 64 MiB. Never point the
+(about 5 hours 27 minutes). Both overwrite the first 64 MiB. Never point the
 benchmark at an existing disk.
 
 **Actions → Benchmarks → Run workflow** runs the full suite on disposable Linux
 runners. PRs, pushes and release tags never run benchmarks. Each request size
-runs in a separate job. Allow about 2 hours 16 minutes
+runs in a separate job. Allow about 2 hours 44 minutes
 plus setup per plain job, including fio. The client and fio use the same
 runner and disk within each job. Up to three jobs measure I/O concurrently.
 The client uses at most two Tokio workers. On multi-CPU hosts the benchmark
@@ -290,9 +325,12 @@ Results measure the whole I/O path and do not establish durable disk speed.
 
 * `WRITE` borrows the precomputed payload via `WriteCtx::from_slice`.
   The caller keeps the buffer alive until the operation completes.
-  Immediate data can still be copied into the command PDU.
+  Immediate data and Data-Out segments use vectored writes.
 * `READ_VERIFIED` checks contents after the latency timer stops. Verification
   is included in throughput. `READ` checks length only.
+* `READ_SEGMENTED` returns the ordered Data-In views and checks their total
+  length without joining them. Compare it with `READ` at the same queue depth
+  and request size. Both paths offer the previous result for reuse.
 * `FIO_READ` and `FIO_WRITE` use open-iscsi and direct libaio on the same
   plain target after the client disconnects. They provide a system baseline.
   Kernel request splitting, caching and payload generation can differ.
@@ -302,7 +340,7 @@ Results measure the whole I/O path and do not establish durable disk speed.
 
 The **Client vs fio** table reports `(client MiB/s / fio MiB/s - 1) × 100`
 for matching READ and WRITE trials. Positive values mean higher client
-throughput. READ_VERIFIED and profiles without fio are excluded.
+throughput. READ_VERIFIED, READ_SEGMENTED and profiles without fio are excluded.
 
 Open **Summary → Benchmark comparison** for IOPS, MiB/s, p50/p99 latency,
 CPU and allocations per operation. CI retains raw CSV trials in

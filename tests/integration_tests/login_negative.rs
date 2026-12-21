@@ -5,15 +5,12 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use iscsi_client_rs::{
-    cfg::{
-        config::{AuthConfig, ChapConfig, Config},
-        logger::init_logger,
-    },
+    cfg::config::{AuthConfig, ChapConfig, Config},
     client::pool_sessions::Pool,
     models::identifiers::Cid,
 };
 
-use crate::integration_tests::common::{connect_cfg, load_config, test_isid, test_path};
+use crate::integration_tests::common::{connect_cfg, load_config, test_isid};
 
 async fn assert_login_rejected(cfg: Config, isid_suffix: u8) -> Result<()> {
     let pool = Pool::new(&cfg);
@@ -35,7 +32,7 @@ async fn assert_login_rejected(cfg: Config, isid_suffix: u8) -> Result<()> {
 
 #[tokio::test]
 async fn invalid_authentication_is_rejected() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
     let cfg = load_config()?;
 
     match &cfg.login.auth {

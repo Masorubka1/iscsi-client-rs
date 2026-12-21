@@ -33,3 +33,32 @@ fn recycled_frames_are_bounded_and_adapt_to_a_new_size() {
     assert!(pool.take(65536).is_some());
     assert_eq!(std::iter::from_fn(|| pool.take(4096)).count(), 31);
 }
+
+#[test]
+fn shared_and_static_segments_are_skipped_without_copying() {
+    use bytes::Bytes;
+
+    let pool = ReadBuffers::default();
+    let data = Bytes::from(vec![7; 4096]);
+    let ptr = data.as_ptr();
+    pool.put_segment(data.clone());
+    pool.put_segment(Bytes::from_static(&[8; 4096]));
+    assert!(pool.take(4096).is_none());
+    pool.put_segment(data);
+    assert_eq!(pool.take(4096).expect("unique frame").as_ptr(), ptr);
+}
+
+#[test]
+fn recycled_segment_keeps_padding_and_digest_capacity() {
+    use bytes::Bytes;
+
+    let pool = ReadBuffers::default();
+    let mut data = Bytes::from(vec![7; 4104]);
+    let ptr = data.as_ptr();
+    data.truncate(4097);
+    pool.put_segment(data);
+    assert!(pool.take(4097).is_none());
+    let frame = pool.take(4104).expect("padded frame with CRC");
+    assert_eq!(frame.as_ptr(), ptr);
+    assert!(frame.is_empty());
+}

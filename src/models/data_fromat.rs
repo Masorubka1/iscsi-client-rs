@@ -15,7 +15,7 @@ use crate::{
     client::pdu_connection::FromBytes,
     models::{
         common::{BasicHeaderSegment, Builder, HEADER_LEN, SendingData},
-        opcode::Opcode,
+        opcode::{BhsOpcode, Opcode},
     },
 };
 
@@ -234,6 +234,14 @@ where T: BasicHeaderSegment + SendingData + FromBytes + ZeroCopyType
 }
 
 impl<T> PDUWithData<T, Bytes> {
+    pub(crate) fn opcode(&self) -> Result<Opcode> {
+        Ok(BhsOpcode::from_header(&self.header_buf)?.opcode)
+    }
+
+    pub(crate) fn header_digest_consumed(&mut self) {
+        self.enable_header_digest = false;
+    }
+
     /// Creates a new `PDUWithData` instance from a header slice and
     /// configuration.
     pub fn from_header_slice(header_buf: [u8; HEADER_LEN], cfg: &Config) -> Self {
@@ -441,20 +449,26 @@ where
 impl<T> PDUWithData<T, Bytes>
 where T: BasicHeaderSegment + FromBytes + ZeroCopyType
 {
-    /// Move a verified data segment out of its frame, excluding padding and
-    /// digests.
+    /// Keep a view of the verified segment, excluding any framing.
+    pub(crate) fn into_segment(self) -> Result<Bytes> {
+        let range = self.data_range()?;
+        anyhow::ensure!(range.end <= self.payload.len(), "truncated data segment");
+        if range == (0..self.payload.len()) {
+            return Ok(self.payload);
+        }
+        Ok(self.payload.slice(range))
+    }
+
     pub(crate) fn into_data(self) -> Result<Vec<u8>> {
         let range = self.data_range()?;
-        anyhow::ensure!(
-            range.end <= self.payload.len(),
-            "failed to get slice payload"
-        );
-        // Slicing Bytes first would promote a uniquely owned Vec to shared storage.
-        let mut data: Vec<u8> = self.payload.into();
         if range.start != 0 {
-            data.copy_within(range.clone(), 0);
+            return Ok(self.into_segment()?.into());
         }
-        data.truncate(range.len());
+        anyhow::ensure!(range.end <= self.payload.len(), "truncated data segment");
+        // Convert before trimming padding and DataDigest to avoid promoting
+        // uniquely owned Bytes to shared storage.
+        let mut data: Vec<u8> = self.payload.into();
+        data.truncate(range.end);
         Ok(data)
     }
 

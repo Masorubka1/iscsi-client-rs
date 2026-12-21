@@ -10,4 +10,5 @@ pub mod config;
 /// Enumerations used in configuration.
 pub mod enums;
 /// Logger initialization.
+#[cfg(feature = "logger")]
 pub mod logger;

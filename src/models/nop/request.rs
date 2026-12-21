@@ -13,7 +13,7 @@ use zerocopy::{
 use crate::{
     client::pdu_connection::FromBytes,
     models::{
-        common::{BasicHeaderSegment, HEADER_LEN, SendingData},
+        common::{BasicHeaderSegment, HEADER_LEN, PduFlags, SendingData},
         data_fromat::ZeroCopyType,
         identifiers::{CmdSn, Itt, Lun, StatSn, Ttt},
         opcode::{BhsOpcode, Opcode, RawBhsOpcode},
@@ -112,11 +112,7 @@ impl NopOutRequestBuilder {
                     tmp.set_opcode_known(Opcode::NopOut);
                     tmp
                 },
-                reserved1: {
-                    let mut tmp = [0; 3];
-                    tmp[0] = 0b1000_0000;
-                    tmp
-                },
+                reserved1: [PduFlags::FINAL.bits(), 0, 0],
                 ..Default::default()
             },
             want_data_digest: false,

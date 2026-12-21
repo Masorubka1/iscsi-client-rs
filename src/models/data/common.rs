@@ -10,6 +10,8 @@ use core::fmt;
 use anyhow::{Result, bail};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
+use crate::models::common::PduFlags;
+
 bitflags::bitflags! {
     #[derive(Default, Debug, PartialEq)]
     /// Flags for iSCSI SCSI Data-Out PDU
@@ -18,7 +20,7 @@ bitflags::bitflags! {
     /// from initiator to target.
     pub struct DataOutFlags: u8 {
         /// Final bit (F) - indicates this is the last Data-Out PDU for the command
-        const FINAL = 0b1000_0000;
+        const FINAL = PduFlags::FINAL.bits();
     }
 }
 
@@ -40,7 +42,7 @@ pub struct RawDataOutFlags(u8);
 
 impl RawDataOutFlags {
     /// Bitmask for the Final flag.
-    pub const FINAL: u8 = 0b1000_0000;
+    pub const FINAL: u8 = DataOutFlags::FINAL.bits();
 
     /// Returns the raw 8-bit value of the flags.
     #[inline]
@@ -136,16 +138,16 @@ pub struct RawDataInFlags(u8);
 
 impl RawDataInFlags {
     /// Bitmask for the Acknowledge (A) flag.
-    pub const A: u8 = 1 << 6;
+    pub const A: u8 = DataInFlags::A.bits();
     /// Bitmask for the Final (F) flag.
-    pub const FINAL: u8 = 1 << 7;
+    pub const FINAL: u8 = DataInFlags::FINAL.bits();
     /// Bitmask for the Residual Overflow (O) flag.
-    pub const O: u8 = 1 << 2;
-    const RESERVED_MASK: u8 = 0b0011_1000;
+    pub const O: u8 = DataInFlags::O.bits();
+    const RESERVED_MASK: u8 = !DataInFlags::all().bits();
     /// Bitmask for the Status Present (S) flag.
-    pub const S: u8 = 1 << 0;
+    pub const S: u8 = DataInFlags::S.bits();
     /// Bitmask for the Residual Underflow (U) flag.
-    pub const U: u8 = 1 << 1;
+    pub const U: u8 = DataInFlags::U.bits();
 
     /// Returns the raw 8-bit value of the flags.
     #[inline]

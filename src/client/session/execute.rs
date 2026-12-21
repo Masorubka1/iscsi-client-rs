@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use dashmap::mapref::entry::Entry;
 use tracing::warn;
 
 use super::{Connection, ExecuteEnv, Session};
@@ -30,13 +29,8 @@ pub(in crate::client) struct RecoveryExhausted {
 }
 
 impl Session {
-    pub(super) fn execute_env(&self, conn: &Connection) -> ExecuteEnv {
-        ExecuteEnv {
-            conn: conn.conn.clone(),
-            itt_gen: self.itt_gen.clone(),
-            cmd_sn: self.cmd_sn.clone(),
-            exp_stat_sn: conn.exp_stat_sn.clone(),
-        }
+    pub(super) fn execute_env(&self, conn: &Arc<Connection>) -> ExecuteEnv {
+        ExecuteEnv { link: conn.clone() }
     }
 
     /// Executes a command on a connection, recovering it within the configured
@@ -97,13 +91,15 @@ impl Session {
         #[cfg(feature = "profiling-puffin")]
         profiling::function_scope!();
         let cid = expected.cid;
-        let removed = match self.conns.entry(cid) {
-            Entry::Occupied(entry) if Arc::ptr_eq(entry.get(), expected) => {
-                Some(entry.remove())
-            },
-            Entry::Occupied(_) => return Ok(()),
-            Entry::Vacant(_) => None,
-        };
+        // A stale recovery must never remove a replacement with the same CID.
+        {
+            let Some(entry) = self.conns.get(&cid) else {
+                return Ok(());
+            };
+            if !Arc::ptr_eq(entry.value(), expected) || !entry.remove() {
+                return Ok(());
+            }
+        }
 
         let recovery = async {
             let conn = ClientConnection::connect(
@@ -117,10 +113,8 @@ impl Session {
 
         // Preserve the failed connection for the next retry unless another task
         // replaced it.
-        if recovery.is_err()
-            && let Some(previous) = removed
-        {
-            self.conns.entry(cid).or_insert(previous);
+        if recovery.is_err() {
+            self.publish_connection(Arc::clone(expected), |_| {});
         }
         recovery
     }
@@ -134,8 +128,7 @@ impl Session {
         profiling::function_scope!();
         let conn = self.connection(cid)?;
         let env = self.execute_env(&conn);
-        let mut ctx =
-            NopCtx::for_reply(env.conn, &env.itt_gen, env.cmd_sn, env.exp_stat_sn, pdu)?;
+        let mut ctx = NopCtx::for_reply(env.link, pdu)?;
         ctx.execute(&conn.conn.stop_writes).await?;
         Ok(())
     }

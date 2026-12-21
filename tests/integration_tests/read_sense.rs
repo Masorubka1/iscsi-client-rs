@@ -5,21 +5,19 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::{config::Config, logger::init_logger},
+    cfg::config::Config,
     client::pool_sessions::Pool,
     control_block::request_sense::fill_request_sense_simple,
     state_machine::{read_states::ReadCtx, tur_states::TurCtx},
 };
 
-use crate::integration_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 /// login -> TUR (expect UA/CC) -> REQUEST SENSE (8B) -> REQUEST SENSE (full)
 /// -> TUR (GOOD) -> INQUIRY (GOOD) — всё через Pool + logout
 #[tokio::test]
 async fn login_ua_request_sense_then_clear_with_tur_pool() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
 
     // --- Pool + connect + login ---
     let cfg: Arc<Config> = Arc::new(load_config()?);

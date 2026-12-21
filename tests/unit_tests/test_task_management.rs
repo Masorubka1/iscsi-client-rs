@@ -41,3 +41,25 @@ fn malformed_task_management_headers_are_rejected() {
         }
     }
 }
+
+#[test]
+fn final_bit_does_not_change_task_function() -> Result<()> {
+    use iscsi_client_rs::models::{
+        common::SendingData, task_management::request::TaskManagementRequest,
+    };
+
+    let mut request = TaskManagementRequest::default();
+    for function in [
+        TaskManagementFunction::AbortTask,
+        TaskManagementFunction::LogicalUnitReset,
+    ] {
+        request.function = function as u8;
+        assert!(!request.get_final_bit());
+        assert_eq!(request.function()?, function);
+        request.set_final_bit();
+        request.set_final_bit();
+        assert!(request.get_final_bit());
+        assert_eq!(request.function()?, function);
+    }
+    Ok(())
+}

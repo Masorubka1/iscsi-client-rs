@@ -12,9 +12,13 @@ use loom::cell::UnsafeCell;
 
 use crate::sync::{AtomicU32, Ordering};
 
+/// Slot key: holds no value.
 const EMPTY: u32 = 0;
+/// Slot key: claimed by an in-progress `exchange`.
 const BUSY: u32 = u32::MAX;
 
+/// A value tagged by a caller-chosen key (e.g. a buffer capacity). The key
+/// doubles as a spin-free lock: `BUSY` grants exclusive access to `value`.
 struct Slot<T> {
     key: AtomicU32,
     value: UnsafeCell<Option<T>>,
@@ -25,6 +29,8 @@ struct Slot<T> {
 unsafe impl<T: Send> Sync for Slot<T> {}
 
 impl<T> Slot<T> {
+    /// If the slot's key is `from`, swap its value with `*value` and retag
+    /// it `to`. Never waits: a busy or mismatched slot just returns false.
     fn exchange(&self, from: u32, to: u32, value: &mut Option<T>) -> bool {
         if self.key.load(Ordering::Relaxed) != from
             || self
@@ -47,6 +53,7 @@ impl<T> Slot<T> {
     }
 }
 
+/// Fixed-size, lock-free pool of reusable values grouped by key.
 pub(super) struct RecyclePool<T, const N: usize = 32>([Slot<T>; N]);
 
 impl<T, const N: usize> std::fmt::Debug for RecyclePool<T, N> {
@@ -67,6 +74,7 @@ impl<T, const N: usize> Default for RecyclePool<T, N> {
 }
 
 impl<T, const N: usize> RecyclePool<T, N> {
+    /// Remove any value stored under `key`.
     pub(super) fn take(&self, key: u32) -> Option<T> {
         assert!(key != EMPTY && key != BUSY);
         let mut value = None;
@@ -78,6 +86,8 @@ impl<T, const N: usize> RecyclePool<T, N> {
         value
     }
 
+    /// Store `item` under `key`, evicting another key's value if the pool is
+    /// full. If every slot is busy the item is simply dropped.
     pub(super) fn put(&self, key: u32, item: T) {
         assert!(key != EMPTY && key != BUSY);
         let mut value = Some(item);

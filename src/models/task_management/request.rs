@@ -12,21 +12,37 @@ use zerocopy::{
 use crate::{
     client::pdu_connection::FromBytes,
     models::{
-        common::{BasicHeaderSegment, HEADER_LEN, SendingData},
+        common::{BasicHeaderSegment, HEADER_LEN, PduFlags, SendingData},
         data_fromat::ZeroCopyType,
         identifiers::{CmdSn, Itt, Lun, StatSn},
         opcode::{BhsOpcode, Opcode, RawBhsOpcode},
     },
 };
 
+bitflags::bitflags! {
+    struct TaskManagementFlags: u8 {
+        const FINAL = PduFlags::FINAL.bits();
+        const FUNCTION = !Self::FINAL.bits();
+    }
+}
+
 /// Supported task management functions.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(zerocopy::TryFromBytes, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskManagementFunction {
     /// Abort the task identified by the referenced ITT.
     AbortTask = 1,
     /// Reset all tasks and SCSI state for the addressed logical unit.
     LogicalUnitReset = 5,
+}
+
+impl TryFrom<u8> for TaskManagementFunction {
+    type Error = anyhow::Error;
+
+    fn try_from(value: u8) -> Result<Self> {
+        <Self as zerocopy::TryFromBytes>::try_read_from_bytes(&[value])
+            .map_err(|_| anyhow::anyhow!("unsupported task management function {value}"))
+    }
 }
 
 /// 48-byte Task Management Function Request BHS.
@@ -50,15 +66,10 @@ pub struct TaskManagementRequest {
 }
 
 impl TaskManagementRequest {
-    const FINAL: u8 = 0x80;
-    const FUNCTION_MASK: u8 = 0x7f;
-
     pub fn function(&self) -> Result<TaskManagementFunction> {
-        match self.function & Self::FUNCTION_MASK {
-            1 => Ok(TaskManagementFunction::AbortTask),
-            5 => Ok(TaskManagementFunction::LogicalUnitReset),
-            value => bail!("unsupported task management function {value}"),
-        }
+        TaskManagementFunction::try_from(
+            self.function & TaskManagementFlags::FUNCTION.bits(),
+        )
     }
 
     pub fn to_bhs_bytes(&self, buf: &mut [u8]) -> Result<()> {
@@ -100,7 +111,7 @@ impl TaskManagementRequestBuilder {
         Self {
             header: TaskManagementRequest {
                 opcode,
-                function: TaskManagementRequest::FINAL | function as u8,
+                function: TaskManagementFlags::FINAL.bits() | function as u8,
                 lun: lun.get().into(),
                 initiator_task_tag: itt.get().into(),
                 referenced_task_tag: u32::MAX.into(),
@@ -143,11 +154,12 @@ impl TaskManagementRequestBuilder {
 
 impl SendingData for TaskManagementRequest {
     fn get_final_bit(&self) -> bool {
-        self.function & Self::FINAL != 0
+        TaskManagementFlags::from_bits_retain(self.function)
+            .contains(TaskManagementFlags::FINAL)
     }
 
     fn set_final_bit(&mut self) {
-        self.function |= Self::FINAL;
+        self.function |= TaskManagementFlags::FINAL.bits();
     }
 
     fn get_continue_bit(&self) -> bool {

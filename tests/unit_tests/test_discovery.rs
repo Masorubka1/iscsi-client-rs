@@ -1,7 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use iscsi_client_rs::state_machine::discovery::DiscoveryCtx;
+use iscsi_client_rs::{
+    cfg::config::Config, models::identifiers::Isid,
+    state_machine::discovery::DiscoveryCtx,
+};
+use tokio_util::sync::CancellationToken;
+
+#[test]
+fn discovery_and_normal_login_keep_their_isid_types() -> anyhow::Result<()> {
+    let cfg = Config::load_from_file("tests/configs/tgt/plain.yaml")?;
+    let discovery = DiscoveryCtx::new(cfg, CancellationToken::new());
+    let (normal, hex) = Isid::generate();
+    assert_eq!(discovery.isid.as_bytes()[0] >> 6, 1);
+    assert_eq!(normal.as_bytes()[0] >> 6, 0);
+    assert_eq!(hex, hex::encode(normal.as_bytes()));
+    Ok(())
+}
 
 #[test]
 fn parse_single_target() {

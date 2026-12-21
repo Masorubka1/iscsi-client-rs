@@ -6,10 +6,7 @@
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-/// Mask that selects the upper 1 bits (**F**) from the first BHS byte.
-const FINAL_FLAG: u8 = 0b1000_0000;
-/// Mask that selects the upper 1 bits (**C**) from the first BHS byte.
-const CONTINUE_FLAG: u8 = 0b0100_0000;
+use crate::models::common::PduFlags;
 
 /// A zero-copy wrapper for the flags in a Text PDU.
 #[repr(transparent)]
@@ -20,24 +17,24 @@ impl RawStageFlags {
     /// Checks if the Final (F) bit is set.
     #[inline]
     pub const fn get_final_bit(&self) -> bool {
-        (self.0 & FINAL_FLAG) != 0
+        PduFlags::from_bits_retain(self.0).contains(PduFlags::FINAL)
     }
 
     /// Toggles the Final (F) bit.
     #[inline]
     pub fn set_final_bit(&mut self) {
-        self.0 ^= FINAL_FLAG
+        self.0 ^= PduFlags::FINAL.bits()
     }
 
     /// Checks if the Continue (C) bit is set.
     #[inline]
     pub const fn get_continue_bit(&self) -> bool {
-        (self.0 & CONTINUE_FLAG) != 0
+        PduFlags::from_bits_retain(self.0).contains(PduFlags::CONTINUE)
     }
 
     /// Toggles the Continue (C) bit.
     #[inline]
     pub fn set_continue_bit(&mut self) {
-        self.0 ^= CONTINUE_FLAG
+        self.0 ^= PduFlags::CONTINUE.bits()
     }
 }

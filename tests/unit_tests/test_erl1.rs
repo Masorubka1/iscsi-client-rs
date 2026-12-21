@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::atomic::Ordering, time::Duration};
 
 use anyhow::{Context, Result};
 use crc32c::crc32c;
 use iscsi_client_rs::{
     cfg::config::Config,
-    client::client::ClientConnection,
+    client::{client::ClientConnection, pool_sessions::Connection},
     models::{
         common::HEADER_LEN,
         identifiers::{IttGen, Lun},
+        opcode::Opcode,
         parse::Pdu,
     },
     state_machine::{common::StateMachineCtx, read_states::ReadCtx},
@@ -49,11 +44,9 @@ async fn setup_with(
     let mut cdb = [0; 16];
     iscsi_client_rs::control_block::read::build_read10(&mut cdb, 0, 2, 0, 0);
     let ctx = ReadCtx::new(
-        conn,
+        Connection::detached(conn, 7, 11),
         Lun::new(LUN),
         &IttGen::new(42.into()),
-        Arc::new(AtomicU32::new(7)),
-        Arc::new(AtomicU32::new(11)),
         1024,
         cdb,
     );
@@ -93,7 +86,7 @@ fn data(sn: u32, flags: u8) -> Vec<u8> {
 
 async fn check_recovery(corrupt: bool, separate: bool) -> Result<()> {
     let (mut ctx, mut peer) = setup(1).await?;
-    let stat = ctx.exp_stat_sn.clone();
+    let stat = ctx.link.exp_stat_sn.clone();
     let target = async {
         let request = header(&mut peer).await?;
         assert_eq!(&request[16..20], &42u32.to_be_bytes());
@@ -147,10 +140,10 @@ async fn check_recovery(corrupt: bool, separate: bool) -> Result<()> {
     .context("READ recovery stalled")??;
     assert_eq!(out.data, [vec![1; 512], vec![2; 512]].concat());
     assert_eq!(out.last_response.is_some(), separate);
-    assert_eq!(ctx.cmd_sn.load(Ordering::SeqCst), 8);
+    assert_eq!(ctx.link.cmd_sn.load(Ordering::SeqCst), 8);
     assert_eq!(stat.load(Ordering::SeqCst), 12);
-    assert!(!ctx.conn.is_poisoned());
-    ctx.conn.kill_now();
+    assert!(!ctx.link.conn.is_poisoned());
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -168,6 +161,7 @@ async fn gap_delays_data_ack_and_separate_response() -> Result<()> {
 async fn erl0_or_bad_header_never_triggers_snack() -> Result<()> {
     for (level, offset, expected) in [
         (0, HEADER_LEN + 4, "DataDigest"),
+        (0, HEADER_LEN, "HeaderDigest"),
         (1, HEADER_LEN, "HeaderDigest"),
     ] {
         let (mut ctx, mut peer) = setup(level).await?;
@@ -187,8 +181,10 @@ async fn erl0_or_bad_header_never_triggers_snack() -> Result<()> {
         let err = read.expect_err("bad digest accepted");
         assert!(format!("{err:#}").contains(expected));
         assert!(ctx.rt.acc.is_empty());
-        assert!(peer.try_read(&mut [0]).is_err());
-        ctx.conn.kill_now();
+        // No SNACK was sent. The poisoned connection may already have closed
+        // its socket, which the peer observes as EOF.
+        assert!(!matches!(peer.try_read(&mut [0]), Ok(n) if n > 0));
+        ctx.link.conn.kill_now();
     }
     Ok(())
 }
@@ -221,9 +217,9 @@ async fn repeated_crc_failure_bounds_retransmissions() -> Result<()> {
             .contains("retransmissions")
     );
     assert!(ctx.rt.acc.is_empty());
-    assert!(ctx.conn.is_poisoned());
-    ctx.conn.graceful_quiesce(Duration::ZERO).await?;
-    ctx.conn.kill_now();
+    assert!(ctx.link.conn.is_poisoned());
+    ctx.link.conn.graceful_quiesce(Duration::ZERO).await?;
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -259,10 +255,8 @@ fn tur(
     itt: u32,
 ) -> iscsi_client_rs::state_machine::tur_states::TurCtx<'static> {
     iscsi_client_rs::state_machine::tur_states::TurCtx::new(
-        ctx.conn.clone(),
+        ctx.link.clone(),
         &IttGen::new(itt.into()),
-        ctx.cmd_sn.clone(),
-        ctx.exp_stat_sn.clone(),
         Lun::new(LUN),
     )
 }
@@ -270,7 +264,7 @@ fn tur(
 #[tokio::test]
 async fn status_gap_across_tasks_wraps_and_ignores_duplicates() -> Result<()> {
     let (ctx, mut peer) = setup(1).await?;
-    ctx.exp_stat_sn.store(u32::MAX, Ordering::SeqCst);
+    ctx.link.exp_stat_sn.store(u32::MAX, Ordering::SeqCst);
     let mut a = tur(&ctx, 42);
     let mut b = tur(&ctx, 43);
     let cancel = CancellationToken::new();
@@ -292,15 +286,15 @@ async fn status_gap_across_tasks_wraps_and_ignores_duplicates() -> Result<()> {
     let second = async {
         b.execute(&cancel).await?;
         let _ = tx.send(());
-        assert_eq!(ctx.exp_stat_sn.load(Ordering::SeqCst), u32::MAX);
+        assert_eq!(ctx.link.exp_stat_sn.load(Ordering::SeqCst), u32::MAX);
         Ok::<_, anyhow::Error>(())
     };
     timeout(Duration::from_secs(2), async {
         tokio::try_join!(target, a.execute(&cancel), second)
     })
     .await??;
-    assert_eq!(ctx.exp_stat_sn.load(Ordering::SeqCst), 1);
-    ctx.conn.kill_now();
+    assert_eq!(ctx.link.exp_stat_sn.load(Ordering::SeqCst), 1);
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -325,8 +319,8 @@ async fn corrupt_status_is_recovered_by_statsn() -> Result<()> {
         tokio::try_join!(task.execute(&cancel), target)
     })
     .await??;
-    assert_eq!(ctx.exp_stat_sn.load(Ordering::SeqCst), 12);
-    ctx.conn.kill_now();
+    assert_eq!(ctx.link.exp_stat_sn.load(Ordering::SeqCst), 12);
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -334,7 +328,7 @@ async fn corrupt_status_is_recovered_by_statsn() -> Result<()> {
 async fn later_tur_cannot_acknowledge_read_with_missing_data() -> Result<()> {
     let (mut ctx, mut peer) = setup(1).await?;
     let mut task = tur(&ctx, 43);
-    let stat = ctx.exp_stat_sn.clone();
+    let stat = ctx.link.exp_stat_sn.clone();
     let cancel = CancellationToken::new();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let target = async {
@@ -359,7 +353,7 @@ async fn later_tur_cannot_acknowledge_read_with_missing_data() -> Result<()> {
     })
     .await??;
     assert_eq!(stat.load(Ordering::SeqCst), 13);
-    ctx.conn.kill_now();
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -385,9 +379,9 @@ async fn rejected_snack_routes_by_embedded_itt_and_consumes_status() -> Result<(
             .to_string()
             .contains("SNACK rejected")
     );
-    assert_eq!(ctx.exp_stat_sn.load(Ordering::SeqCst), 13);
-    assert!(!ctx.conn.is_poisoned());
-    ctx.conn.kill_now();
+    assert_eq!(ctx.link.exp_stat_sn.load(Ordering::SeqCst), 13);
+    assert!(!ctx.link.conn.is_poisoned());
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -397,11 +391,9 @@ fn write_ctx(
     let mut cdb = [0; 16];
     iscsi_client_rs::control_block::write::build_write10(&mut cdb, 0, 2, 0, 0);
     iscsi_client_rs::state_machine::write_states::WriteCtx::new(
-        ctx.conn.clone(),
+        ctx.link.clone(),
         Lun::new(LUN),
         &IttGen::new(42.into()),
-        ctx.cmd_sn.clone(),
-        ctx.exp_stat_sn.clone(),
         cdb,
         [vec![3; 512], vec![4; 512]].concat(),
     )
@@ -470,8 +462,8 @@ async fn write_recovers_r2t_gap_duplicate_and_overlapping_recovery_after_last_by
     })
     .await??;
     assert_eq!(result.sent_bytes, 1024);
-    assert_eq!(ctx.exp_stat_sn.load(Ordering::SeqCst), 13);
-    ctx.conn.kill_now();
+    assert_eq!(ctx.link.exp_stat_sn.load(Ordering::SeqCst), 13);
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -501,14 +493,23 @@ async fn rejected_immediate_data_reuses_original_command_identity() -> Result<()
         tokio::try_join!(write.execute(&cancel), target)
     })
     .await??;
-    assert_eq!(ctx.cmd_sn.load(Ordering::SeqCst), 8);
-    ctx.conn.kill_now();
+    assert_eq!(ctx.link.cmd_sn.load(Ordering::SeqCst), 8);
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
 #[tokio::test]
 async fn resegmentation_preserves_acked_prefix_and_requires_matching_snack_tag()
 -> Result<()> {
+    check_resegmentation(false).await
+}
+
+#[tokio::test]
+async fn segmented_read_retains_acknowledged_prefix() -> Result<()> {
+    check_resegmentation(true).await
+}
+
+async fn check_resegmentation(segmented: bool) -> Result<()> {
     let (mut ctx, mut peer) =
         setup_with(1, |cfg| cfg.runtime.response_queue_capacity = 1).await?;
     ctx.read_len = 2048;
@@ -559,13 +560,26 @@ async fn resegmentation_preserves_acked_prefix_and_requires_matching_snack_tag()
         .await?;
         Ok::<_, anyhow::Error>(())
     };
-    let (result, ()) = timeout(Duration::from_secs(2), async {
-        tokio::try_join!(ctx.execute(&cancel), target)
+    let conn = ctx.link.conn.clone();
+    let ack = ctx.link.exp_stat_sn.clone();
+    let read = async {
+        if segmented {
+            let result = ctx.segmented().execute(&cancel).await?;
+            assert_eq!(result.data.len(), 2);
+            assert_eq!(result.data[0].as_ref(), &[1; 512]);
+            assert_eq!(result.data[1].as_ref(), &[8; 1536]);
+        } else {
+            let result = ctx.execute(&cancel).await?;
+            assert_eq!(result.data, [vec![1; 512], vec![8; 1536]].concat());
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(2), async {
+        tokio::try_join!(read, target)
     })
     .await??;
-    assert_eq!(result.data, [vec![1; 512], vec![8; 1536]].concat());
-    assert_eq!(ctx.exp_stat_sn.load(Ordering::SeqCst), 12);
-    ctx.conn.kill_now();
+    assert_eq!(ack.load(Ordering::SeqCst), 12);
+    conn.kill_now();
     Ok(())
 }
 
@@ -592,7 +606,7 @@ async fn stalled_read_requests_only_data_after_last_ack() -> Result<()> {
     })
     .await??;
     assert_eq!(result.data, [vec![1; 512], vec![2; 512]].concat());
-    ctx.conn.kill_now();
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -618,8 +632,8 @@ async fn corrupt_async_notification_is_recovered_before_advancing_status() -> Re
         tokio::try_join!(command.execute(&cancel), target)
     })
     .await??;
-    assert_eq!(ctx.exp_stat_sn.load(Ordering::SeqCst), 13);
-    ctx.conn.kill_now();
+    assert_eq!(ctx.link.exp_stat_sn.load(Ordering::SeqCst), 13);
+    ctx.link.conn.kill_now();
     Ok(())
 }
 
@@ -664,6 +678,170 @@ async fn data_out_pads_each_unaligned_segment_before_digest() -> Result<()> {
         tokio::try_join!(write.execute(&cancel), target)
     })
     .await??;
-    ctx.conn.kill_now();
+    ctx.link.conn.kill_now();
+    Ok(())
+}
+
+#[tokio::test]
+async fn crc_read_reuses_full_frame_with_separate_status() -> Result<()> {
+    for level in [0, 1] {
+        let (mut ctx, mut peer) = setup(level).await?;
+        ctx.read_len = 4096;
+        let mut previous = vec![0xa5; 4096 + 4];
+        previous.truncate(4096);
+        let ptr = previous.as_ptr();
+        let mut ctx = ctx.with_buffer(previous);
+        let cancel = CancellationToken::new();
+        let target = async {
+            header(&mut peer).await?;
+            peer.write_all(&response(0x25, 42, 0, |_| {}, &[7; 4096]))
+                .await?;
+            peer.write_all(&response(
+                0x21,
+                42,
+                11,
+                |h| h[36..40].copy_from_slice(&1u32.to_be_bytes()),
+                &[],
+            ))
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (read, ()) = timeout(Duration::from_secs(2), async {
+            tokio::try_join!(ctx.execute(&cancel), target)
+        })
+        .await??;
+        assert_eq!(read.data.as_ptr(), ptr);
+        assert_eq!(read.data, vec![7; 4096]);
+        assert!(read.last_response.is_some());
+        ctx.link.conn.kill_now();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn segmented_crc_read_strips_padding_and_digests() -> Result<()> {
+    let (mut ctx, mut peer) = setup(0).await?;
+    ctx.read_len = 8;
+    let conn = ctx.link.conn.clone();
+    let mut read = ctx.segmented();
+    let cancel = CancellationToken::new();
+    let target = async {
+        header(&mut peer).await?;
+        peer.write_all(&response(0x25, 42, 0, |_| {}, b"abc"))
+            .await?;
+        peer.write_all(&response(
+            0x25,
+            42,
+            11,
+            |h| {
+                h[1] |= 1;
+                h[36..40].copy_from_slice(&1u32.to_be_bytes());
+                h[40..44].copy_from_slice(&3u32.to_be_bytes());
+            },
+            b"defgh",
+        ))
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async {
+        tokio::try_join!(read.execute(&cancel), target)
+    })
+    .await??;
+    assert_eq!(result.data.len(), 2);
+    assert_eq!(result.data[0].as_ref(), b"abc");
+    assert_eq!(result.data[1].as_ref(), b"defgh");
+    conn.kill_now();
+    Ok(())
+}
+
+#[tokio::test]
+async fn reject_cannot_use_padding_or_digest_to_complete_a_truncated_bhs() -> Result<()> {
+    let (mut ctx, mut peer) = setup(1).await?;
+    let cancel = CancellationToken::new();
+    let target = async {
+        let original = header(&mut peer).await?;
+        let reject = response(
+            Opcode::Reject as u8,
+            u32::MAX,
+            11,
+            |_| {},
+            &original[..HEADER_LEN - 1],
+        );
+        peer.write_all(&reject).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (read, server) = timeout(Duration::from_secs(2), async {
+        tokio::join!(ctx.execute(&cancel), target)
+    })
+    .await?;
+    server?;
+    let err = read.expect_err("accepted incomplete rejected header");
+    assert!(format!("{err:#}").contains("truncated Reject"), "{err:#}");
+    assert!(ctx.link.conn.is_poisoned());
+    Ok(())
+}
+
+#[tokio::test]
+async fn segmented_read_reuses_vector_and_exclusive_crc_frames() -> Result<()> {
+    for level in [0, 1] {
+        let (mut ctx, mut peer) = setup(level).await?;
+        ctx.read_len = 8192;
+        let conn = ctx.link.conn.clone();
+        let mut previous = Vec::new();
+        let cancel = CancellationToken::new();
+        let mut retained = None;
+        for round in 0..2u32 {
+            let mut request = ReadCtx::new(
+                ctx.link.clone(),
+                ctx.lun,
+                &IttGen::new((42 + round).into()),
+                ctx.read_len,
+                ctx.cdb,
+            )
+            .segmented()
+            .with_buffer(std::mem::take(&mut previous));
+            let target = async {
+                header(&mut peer).await?;
+                for sn in 0..2u32 {
+                    peer.write_all(&response(
+                        Opcode::ScsiDataIn as u8,
+                        42 + round,
+                        11 + round,
+                        |h| {
+                            if sn == 1 {
+                                h[1] |= 1;
+                            }
+                            h[36..40].copy_from_slice(&sn.to_be_bytes());
+                            h[40..44].copy_from_slice(&(sn * 4096).to_be_bytes());
+                        },
+                        &[1 + (round * 2 + sn) as u8; 4096],
+                    ))
+                    .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (read, ()) = timeout(Duration::from_secs(2), async {
+                tokio::try_join!(request.execute(&cancel), target)
+            })
+            .await??;
+            assert_eq!(read.data.len(), 2);
+            for (index, part) in read.data.iter().enumerate() {
+                assert_eq!(part.as_ref(), &[1 + (round * 2) as u8 + index as u8; 4096]);
+            }
+            if let Some((vector, frame, clone)) = retained.take() {
+                assert_eq!(read.data.as_ptr(), vector);
+                assert_eq!(read.data[0].as_ptr(), frame);
+                assert_eq!(clone, bytes::Bytes::from_static(&[2; 4096]));
+            } else {
+                retained = Some((
+                    read.data.as_ptr(),
+                    read.data[0].as_ptr(),
+                    read.data[1].clone(),
+                ));
+            }
+            previous = read.data;
+        }
+        conn.kill_now();
+    }
     Ok(())
 }

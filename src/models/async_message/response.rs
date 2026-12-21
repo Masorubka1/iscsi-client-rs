@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2012-2025 Andrei Maltsev
 
-//! Asynchronous target notifications (RFC 7143 §11.9).
-
 use anyhow::{Result, ensure};
 use zerocopy::{
     BigEndian, FromBytes as ZFromBytes, Immutable, IntoBytes, KnownLayout, U16, U32, U64,
@@ -11,7 +9,7 @@ use zerocopy::{
 use crate::{
     client::pdu_connection::FromBytes,
     models::{
-        common::{BasicHeaderSegment, HEADER_LEN, SendingData},
+        common::{BasicHeaderSegment, HEADER_LEN, PduFlags, SendingData},
         data_fromat::ZeroCopyType,
         identifiers::Itt,
         opcode::{BhsOpcode, Opcode},
@@ -48,7 +46,7 @@ impl FromBytes for AsyncMessage {
             .map_err(|_| anyhow::anyhow!("invalid Async Message BHS"))?;
         ensure!(
             header.opcode == Opcode::AsyncMessage as u8
-                && header.flags == 0x80
+                && header.flags == PduFlags::FINAL.bits()
                 && header.itt.get() == Itt::RESERVED,
             "invalid Async Message"
         );
@@ -58,11 +56,11 @@ impl FromBytes for AsyncMessage {
 
 impl SendingData for AsyncMessage {
     fn get_final_bit(&self) -> bool {
-        self.flags & 0x80 != 0
+        PduFlags::from_bits_retain(self.flags).contains(PduFlags::FINAL)
     }
 
     fn set_final_bit(&mut self) {
-        self.flags |= 0x80;
+        self.flags |= PduFlags::FINAL.bits();
     }
 
     fn get_continue_bit(&self) -> bool {

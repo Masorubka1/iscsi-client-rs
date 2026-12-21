@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::Result;
 use thiserror::Error;
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
+use crate::client::cancellation::Cancellation;
 
 #[derive(Debug, Error)]
 pub(crate) enum ClientIoError {
@@ -27,21 +27,25 @@ pub(super) async fn io_with_timeout<F, T>(
     label: &'static str,
     fut: F,
     io_timeout: Duration,
-    cancel: &CancellationToken,
+    cancel: &Cancellation,
 ) -> Result<T>
 where
     F: Future<Output = std::io::Result<T>>,
 {
     #[cfg(feature = "profiling-puffin")]
     profiling::scope!("io_with_timeout", label);
+    if cancel.is_cancelled() {
+        return Err(ClientIoError::Cancelled { label }.into());
+    }
     tokio::select! {
-        _ = cancel.cancelled() => Err(ClientIoError::Cancelled { label }.into()),
+        biased;
         res = timeout(io_timeout, fut) => {
             match res {
                 Ok(Ok(v)) => Ok(v),
                 Ok(Err(e)) => Err(e.into()),
                 Err(_) => Err(ClientIoError::Timeout { label }.into()),
             }
-        }
+        },
+        _ = cancel.cancelled() => Err(ClientIoError::Cancelled { label }.into()),
     }
 }

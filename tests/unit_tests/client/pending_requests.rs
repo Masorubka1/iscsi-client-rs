@@ -17,6 +17,7 @@ use crate::{
 fn response(value: u8) -> RawPdu {
     RawPdu {
         header: [0; HEADER_LEN],
+        header_verified: false,
         payload: Bytes::from(vec![value]),
     }
 }
@@ -174,15 +175,15 @@ async fn exchange_rejects_a_second_command_without_losing_the_first() -> Result<
 async fn stale_abort_cannot_unregister_a_new_command() -> Result<()> {
     let registry = Arc::new(PendingRequests::new(1));
     let itt = Itt::default();
-    let mut first = registry.register(itt)?;
+    let mut first = registry.register_scsi(itt, 0.into(), 17.into())?;
     assert!(registry.task(itt).is_err());
-    first.mark_sent(0.into(), 17.into());
+    first.mark_sent();
     let task = registry.task(itt)?;
     registry.deliver(itt, response(0)).await?;
     first.recv().await?;
     drop(first);
-    let mut second = registry.register(itt)?;
-    second.mark_sent(0.into(), 18.into());
+    let mut second = registry.register_scsi(itt, 0.into(), 18.into())?;
+    second.mark_sent();
     registry.complete_abort(task);
     registry.deliver(itt, response(1)).await?;
     assert_eq!(second.recv().await?.payload[0], 1);
@@ -194,9 +195,9 @@ async fn recycled_queue_never_leaks_replies_or_task_state() -> Result<()> {
     let registry = Arc::new(PendingRequests::new(2));
     let itt = Itt::default();
     for step in 0..96 {
-        let mut request = registry.register(itt)?;
+        let mut request = registry.register_scsi(itt, 0.into(), 17.into())?;
         assert!(registry.task(itt).is_err());
-        request.mark_sent(0.into(), 17.into());
+        request.mark_sent();
         registry.deliver(itt, response(step)).await?;
         assert_eq!(request.recv().await?.payload[0], step);
         if step == 40 {
@@ -227,4 +228,175 @@ async fn dropping_a_busy_route_releases_the_blocked_sender() -> Result<()> {
     registry.deliver(itt, response(4)).await?;
     assert_eq!(new.recv().await?.payload[0], 4);
     Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_generations_keep_distinct_routes_across_reset() -> Result<()> {
+    let registry = Arc::new(PendingRequests::new(1));
+    let old = Itt::from(1);
+    let new = Itt::from(257);
+    let mut first = registry.register_scsi(old, 0.into(), 17.into())?;
+    let mut second = registry.register_scsi(new, 1.into(), 18.into())?;
+    first.mark_sent();
+    second.mark_sent();
+    assert!(registry.register(old).is_err());
+    assert_eq!(registry.inflight_count(), 2);
+    registry.complete_reset(0.into());
+    assert!(first.recv().await.is_err());
+    assert!(registry.deliver(old, response(1)).await.is_err());
+    assert_eq!(registry.inflight_tags(), [new]);
+    registry.deliver(new, response(2)).await?;
+    assert_eq!(second.recv().await?.payload[0], 2);
+    drop(second);
+    assert!(registry.is_drained());
+    Ok(())
+}
+
+#[test]
+fn concurrent_registration_has_one_winner_per_generation() {
+    let registry = Arc::new(PendingRequests::new(1));
+    let start = std::sync::Barrier::new(8);
+    let requests = std::thread::scope(|scope| {
+        let handles = (0..8)
+            .map(|i| {
+                let start = &start;
+                let registry = &registry;
+                let itt = Itt::from((i % 2) * 256u32);
+                scope.spawn(move || {
+                    start.wait();
+                    registry.register(itt)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("registration worker").ok())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(requests.len(), 2);
+    assert_eq!(registry.inflight_tags(), [0.into(), 256.into()]);
+    drop(requests);
+    assert!(registry.is_drained());
+}
+
+#[test]
+fn racing_slot_removals_preserve_the_surviving_generation() -> Result<()> {
+    let registry = Arc::new(PendingRequests::new(1));
+    let survivor = registry.register(0.into())?;
+    let start = std::sync::Barrier::new(4);
+    let requests = (1..=4u32)
+        .map(|generation| registry.register((generation * 256).into()))
+        .collect::<Result<Vec<_>>>()?;
+    std::thread::scope(|scope| {
+        for request in requests {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                drop(request);
+            });
+        }
+    });
+    assert_eq!(registry.inflight_count(), 1);
+    assert_eq!(registry.inflight_tags(), [Itt::default()]);
+    drop(survivor);
+    assert!(registry.is_drained());
+    Ok(())
+}
+
+#[tokio::test]
+async fn recycled_route_invalidates_previous_route_key_even_with_same_itt() -> Result<()>
+{
+    let registry = Arc::new(PendingRequests::new(1));
+    let itt = Itt::default();
+    let mut first = registry.register(itt)?;
+    let old_key = first.key();
+    registry.deliver(itt, response(1)).await?;
+    first.recv().await?;
+    drop(first);
+    for _ in 0..64 {
+        let mut next = registry.register(itt)?;
+        assert_ne!(old_key, next.key());
+        registry.deliver(itt, response(2)).await?;
+        assert_eq!(next.recv().await?.payload[0], 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reusing_a_hole_preserves_later_keys_and_rejects_stale_abort() -> Result<()> {
+    let registry = Arc::new(PendingRequests::new(1));
+    let itt = Itt::default();
+    let first = registry.register_scsi(itt, 0.into(), 1.into())?;
+    first.mark_sent();
+    let old = registry.task(itt)?;
+    let later = registry.register_scsi(256.into(), 0.into(), 2.into())?;
+    later.mark_sent();
+    let active = registry.task(256.into())?;
+    drop(first);
+    let mut replacement = registry.register(itt)?;
+    registry.complete_abort(old);
+    registry.complete_abort(active);
+    assert_eq!(registry.inflight_tags(), [itt]);
+    registry.deliver(itt, response(7)).await?;
+    assert_eq!(replacement.recv().await?.payload[0], 7);
+    drop(replacement);
+    drop(later);
+    assert!(registry.is_drained());
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_lookup_uses_all_four_bytes_and_preserves_siblings() -> Result<()> {
+    let registry = Arc::new(PendingRequests::new(1));
+    let tags = [0u32, 1 << 24, 1 << 16, 1 << 8, 1, u32::MAX - 1];
+    let mut active = Vec::new();
+    for tag in tags {
+        let itt = Itt::from(tag);
+        active.push((itt, registry.register(itt)?));
+        assert!(registry.register(itt).is_err());
+    }
+    assert!(
+        registry
+            .deliver((2 << 24).into(), response(99))
+            .await
+            .is_err()
+    );
+    for (i, (itt, _)) in active.iter().enumerate() {
+        registry.deliver(*itt, response(i as u8)).await?;
+    }
+    for (i, (_, request)) in active.iter_mut().enumerate() {
+        assert_eq!(request.recv().await?.payload[0], i as u8);
+    }
+    while !active.is_empty() {
+        let (tag, request) = active.swap_remove(0);
+        drop(request);
+        assert!(registry.deliver(tag, response(0)).await.is_err());
+        assert_eq!(registry.inflight_count(), active.len());
+        for (itt, request) in &mut active {
+            registry.deliver(*itt, response(42)).await?;
+            assert_eq!(request.recv().await?.payload[0], 42);
+        }
+    }
+    assert!(registry.is_drained());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_slot_queue_wakes_both_sides_in_order() -> Result<()> {
+    let registry = Arc::new(PendingRequests::new(1));
+    let itt = Itt::default();
+    let mut request = registry.register(itt)?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let producer = tokio::spawn(async move {
+            for i in 0..4096 {
+                registry.deliver(itt, response(i as u8)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        for i in 0..4096 {
+            assert_eq!(request.recv().await?.payload[0], i as u8);
+        }
+        producer.await?
+    })
+    .await?
 }

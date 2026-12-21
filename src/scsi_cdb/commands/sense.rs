@@ -57,6 +57,26 @@ pub enum PageControl {
     Saved = 0b11,
 }
 
+bitflags::bitflags! {
+    struct ModeFlags: u8 {
+        const LONG_LBA = 1 << 4;
+        const DISABLE_BLOCK_DESCRIPTORS = 1 << 3;
+    }
+}
+
+bitflags::bitflags! {
+    struct ModePage: u8 {
+        const CONTROL = 0b1100_0000;
+        const CODE = 0b0011_1111;
+    }
+}
+
+impl ModePage {
+    fn encode(page: u8, control: PageControl) -> u8 {
+        (page & Self::CODE.bits())
+            | ((control as u8) << Self::CONTROL.bits().trailing_zeros())
+    }
+}
 
 command!(ModeSense6,6,0x1a,{flags:u8,page:u8,subpage:u8,allocation_length:u8});
 command!(ModeSense10,10,0x5a,{flags:u8,page:u8,subpage:u8,reserved:[u8;3],allocation_length:U16});
@@ -65,8 +85,8 @@ impl ModeSense6 {
     pub fn new(page: u8, allocation_length: u8) -> Self {
         Self {
             operation_code: Self::OPCODE,
-            flags: 8,
-            page: page & 0x3f,
+            flags: ModeFlags::DISABLE_BLOCK_DESCRIPTORS.bits(),
+            page: ModePage::encode(page, PageControl::Current),
             subpage: 0,
             allocation_length,
             control: 0,
@@ -78,8 +98,8 @@ impl ModeSense10 {
     pub fn new(page: u8, allocation_length: u16) -> Self {
         Self {
             operation_code: Self::OPCODE,
-            flags: 8,
-            page: page & 0x3f,
+            flags: ModeFlags::DISABLE_BLOCK_DESCRIPTORS.bits(),
+            page: ModePage::encode(page, PageControl::Current),
             subpage: 0,
             reserved: [0; 3],
             allocation_length: allocation_length.into(),
@@ -88,7 +108,9 @@ impl ModeSense10 {
     }
 
     pub fn long_lba(mut self, enable: bool) -> Self {
-        self.flags = (self.flags & !0x10) | (u8::from(enable) << 4);
+        let mut flags = ModeFlags::from_bits_retain(self.flags);
+        flags.set(ModeFlags::LONG_LBA, enable);
+        self.flags = flags.bits();
         self
     }
 }
@@ -97,12 +119,14 @@ macro_rules! mode_options {
     ($name:ident) => {
         impl $name {
             pub fn disable_block_descriptors(mut self, disable: bool) -> Self {
-                self.flags = (self.flags & !8) | (u8::from(disable) << 3);
+                let mut flags = ModeFlags::from_bits_retain(self.flags);
+                flags.set(ModeFlags::DISABLE_BLOCK_DESCRIPTORS, disable);
+                self.flags = flags.bits();
                 self
             }
 
             pub fn page_control(mut self, pc: PageControl) -> Self {
-                self.page = (self.page & 0x3f) | ((pc as u8) << 6);
+                self.page = ModePage::encode(self.page, pc);
                 self
             }
 

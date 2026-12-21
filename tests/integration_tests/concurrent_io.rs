@@ -5,7 +5,6 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use iscsi_client_rs::{
-    cfg::logger::init_logger,
     client::pool_sessions::Pool,
     control_block::{
         read::build_read10,
@@ -17,9 +16,7 @@ use iscsi_client_rs::{
 };
 use serial_test::serial;
 
-use crate::integration_tests::common::{
-    connect_cfg, get_lun, load_config, test_isid, test_path,
-};
+use crate::integration_tests::common::{connect_cfg, get_lun, load_config, test_isid};
 
 const REQUESTS: u32 = 32;
 const START_LBA: u32 = 16_384;
@@ -27,7 +24,7 @@ const START_LBA: u32 = 16_384;
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[serial]
 async fn concurrent_writes_and_reads_share_one_connection() -> Result<()> {
-    let _ = init_logger(&test_path());
+    super::common::init_test_logger();
     let cfg = Arc::new(load_config()?);
     let pool = Pool::new(&cfg);
 

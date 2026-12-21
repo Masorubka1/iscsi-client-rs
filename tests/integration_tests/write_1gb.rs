@@ -54,6 +54,7 @@ fn choose_lba_safely(max_lba: u64, need_blocks: u64) -> Result<u32> {
 #[serial]
 async fn write10_read10_1_gib_plain_pool_multi_tsih_mcs() -> Result<()> {
     // Keep the original transport failure visible even if recovery also fails.
+    #[cfg(feature = "logger")]
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
         .with_test_writer()

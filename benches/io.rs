@@ -35,6 +35,7 @@ enum Operation {
     Write,
     Read,
     ReadVerified,
+    ReadSegmented,
 }
 
 impl Operation {
@@ -43,6 +44,7 @@ impl Operation {
             Self::Write => "write",
             Self::Read => "read",
             Self::ReadVerified => "read_verified",
+            Self::ReadSegmented => "read_segmented",
         }
     }
 }
@@ -71,6 +73,7 @@ async fn batch(
             let slots = REGION / bytes;
             let mut index = lane;
             let mut previous = Vec::new();
+            let mut segments = Vec::new();
             while match limit {
                 Limit::Until(end) => Instant::now() < end,
                 Limit::Count(count) => index < count,
@@ -88,6 +91,19 @@ async fn batch(
                         })
                         .await?;
                     latencies.push(started.elapsed());
+                } else if matches!(op, Operation::ReadSegmented) {
+                    let cdb = Read10::new(lba, blocks).build();
+                    let read = session
+                        .execute_with_ctx(Cid::ZERO, |env| {
+                            ReadCtx::from_execute_env(env, disk.lun, bytes as u32, cdb)
+                                .segmented()
+                                .with_buffer(std::mem::take(&mut segments))
+                        })
+                        .await?;
+                    latencies.push(started.elapsed());
+                    let received: usize = read.data.iter().map(|part| part.len()).sum();
+                    ensure!(received == bytes, "short segmented read at LBA {lba}");
+                    segments = read.data;
                 } else {
                     let cdb = Read10::new(lba, blocks).build();
                     let read = session
@@ -214,10 +230,12 @@ async fn main() -> Result<()> {
     }
     for &bytes in sizes {
         for depth in [1, 8, 32] {
-            for op in [Operation::Write, Operation::ReadVerified, Operation::Read] {
-                if !full && matches!(op, Operation::Read) {
-                    continue;
-                }
+            for op in [
+                Operation::Write,
+                Operation::ReadVerified,
+                Operation::Read,
+                Operation::ReadSegmented,
+            ] {
                 let warmup = if full {
                     Limit::Until(Instant::now() + Duration::from_secs(5))
                 } else {

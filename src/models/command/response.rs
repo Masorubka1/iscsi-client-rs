@@ -13,7 +13,10 @@ use zerocopy::{
 use crate::{
     client::pdu_connection::FromBytes,
     models::{
-        command::zero_copy::{RawResponseCode, RawScsiCmdRespFlags, RawScsiStatus},
+        command::{
+            common::{ResponseCode, ScsiStatus},
+            zero_copy::{RawResponseCode, RawScsiCmdRespFlags, RawScsiStatus},
+        },
         common::{BasicHeaderSegment, HEADER_LEN, SendingData},
         data_fromat::ZeroCopyType,
         identifiers::Itt,
@@ -49,6 +52,11 @@ pub struct ScsiCommandResponse {
 }
 
 impl ScsiCommandResponse {
+    pub(crate) fn is_good(&self) -> bool {
+        matches!(self.response.decode(), Ok(ResponseCode::CommandCompleted))
+            && matches!(self.status.decode(), Ok(ScsiStatus::Good))
+    }
+
     /// Serializes the BHS into a byte buffer.
     pub fn to_bhs_bytes(&self, buf: &mut [u8]) -> Result<()> {
         buf.fill(0);

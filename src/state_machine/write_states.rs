@@ -7,10 +7,7 @@ mod recovery;
 
 use std::{
     marker::PhantomData,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,16 +16,19 @@ use tracing::debug;
 
 use crate::{
     cfg::enums::YesNo,
-    client::{Exchange, client::ClientConnection, pool_sessions::ExecuteEnv},
+    client::{
+        Exchange,
+        pool_sessions::{Connection, ExecuteEnv},
+    },
     models::{
         command::{
             common::{ResponseCode, ScsiStatus, TaskAttribute},
-            request::{ScsiCommandRequest, ScsiCommandRequestBuilder},
+            request::ScsiCommandRequestBuilder,
             response::ScsiCommandResponse,
         },
-        common::{Builder, HEADER_LEN, SendingData},
+        common::{HEADER_LEN, SendingData},
         data::{request::ScsiDataOutBuilder, sense_data::SenseData},
-        data_fromat::{PduRequest, PduResponse},
+        data_fromat::PduResponse,
         identifiers::{Itt, IttGen, Lun, Ttt},
         ready_2_transfer::response::ReadyToTransfer,
     },
@@ -40,11 +40,10 @@ use crate::{
 pub struct WriteCtx<'a, B = Vec<u8>> {
     _lt: PhantomData<&'a ()>,
 
-    pub conn: Arc<ClientConnection>,
+    /// The connection and session counters this WRITE runs on.
+    pub link: Arc<Connection>,
     pub lun: Lun,
     pub itt: Itt,
-    pub cmd_sn: Arc<AtomicU32>,
-    pub exp_stat_sn: Arc<AtomicU32>,
 
     pub cdb: [u8; 16],
     pub payload: B,
@@ -79,54 +78,33 @@ impl<'a> WriteCtx<'a> {
     }
 
     pub fn new(
-        conn: Arc<ClientConnection>,
+        link: Arc<Connection>,
         lun: Lun,
         itt_gen: &IttGen,
-        cmd_sn: Arc<AtomicU32>,
-        exp_stat_sn: Arc<AtomicU32>,
         cdb: [u8; 16],
         payload: impl Into<Vec<u8>>,
     ) -> Self {
-        Self::build(
-            conn,
-            lun,
-            itt_gen.fetch_inc(),
-            cmd_sn,
-            exp_stat_sn,
-            cdb,
-            payload.into(),
-        )
+        Self::build(link, lun, itt_gen.fetch_inc(), cdb, payload.into())
     }
 }
 
 impl<B> WriteCtx<'_, B> {
     fn with_payload(env: ExecuteEnv, lun: Lun, cdb: [u8; 16], payload: B) -> Self {
-        Self::build(
-            env.conn,
-            lun,
-            env.itt_gen.fetch_inc(),
-            env.cmd_sn,
-            env.exp_stat_sn,
-            cdb,
-            payload,
-        )
+        let itt = env.link.itt_gen.fetch_inc();
+        Self::build(env.link, lun, itt, cdb, payload)
     }
 
     fn build(
-        conn: Arc<ClientConnection>,
+        link: Arc<Connection>,
         lun: Lun,
         itt: Itt,
-        cmd_sn: Arc<AtomicU32>,
-        exp_stat_sn: Arc<AtomicU32>,
         cdb: [u8; 16],
         payload: B,
     ) -> Self {
         Self {
-            conn,
+            link,
             lun,
             itt,
-            cmd_sn,
-            exp_stat_sn,
             cdb,
             payload,
             buf: [0u8; HEADER_LEN],
@@ -141,31 +119,31 @@ impl<B> WriteCtx<'_, B> {
     /// Returns whether the peer expects an initial R2T.
     #[inline]
     fn peer_initial_r2t(&self) -> bool {
-        self.conn.cfg.login.write_flow.initial_r2t == YesNo::Yes
+        self.link.conn.cfg.login.write_flow.initial_r2t == YesNo::Yes
     }
 
     /// Returns whether the peer accepts immediate data.
     #[inline]
     fn peer_immediate_data(&self) -> bool {
-        self.conn.cfg.login.write_flow.immediate_data == YesNo::Yes
+        self.link.conn.cfg.login.write_flow.immediate_data == YesNo::Yes
     }
 
     /// Returns the peer's first burst length.
     #[inline]
     fn peer_first_burst(&self) -> usize {
-        self.conn.cfg.login.flow.first_burst_length as usize
+        self.link.conn.cfg.login.flow.first_burst_length as usize
     }
 
     /// Returns the peer's maximum burst length.
     #[inline]
     fn peer_max_burst(&self) -> usize {
-        self.conn.cfg.login.flow.max_burst_length as usize
+        self.link.conn.cfg.login.flow.max_burst_length as usize
     }
 
     /// Returns the peer's maximum receive data segment length.
     #[inline]
     fn peer_mrdsl(&self) -> usize {
-        self.conn.cfg.login.flow.max_recv_data_segment_length as usize
+        self.link.conn.cfg.login.flow.max_recv_data_segment_length as usize
     }
 }
 
@@ -174,57 +152,54 @@ impl<B> WriteCtx<'_, B> {
 pub struct Start;
 
 impl Start {
-    /// Sends a WRITE command with an optional immediate payload.
-    async fn send_write_command(
-        ctx: &mut WriteCtx<'_, impl AsRef<[u8]> + Send + Sync>,
-        io: &mut Exchange,
-        first_burst: usize,
-    ) -> Result<u32> {
-        let submission = ctx.conn.begin_command(&ctx.cmd_sn).await;
-        let cmd_sn = submission.cmd_sn;
-        Self::transmit(ctx, io, first_burst, cmd_sn, false).await?;
-        Ok(cmd_sn)
-    }
-
+    /// Sends a WRITE command with an optional immediate payload and returns
+    /// its CmdSN.
+    ///
+    /// `resend_cmd_sn` is `None` for the first transmission, which opens the
+    /// exchange and allocates a new CmdSN. A retransmission after a digest
+    /// Reject passes the original CmdSN and reuses the open exchange.
     async fn transmit(
         ctx: &mut WriteCtx<'_, impl AsRef<[u8]> + Send + Sync>,
         io: &mut Exchange,
         first_burst: usize,
-        cmd_sn: u32,
-        retry: bool,
-    ) -> Result<()> {
+        resend_cmd_sn: Option<u32>,
+    ) -> Result<u32> {
         let imm_len = first_burst.min(ctx.peer_mrdsl());
-        let esn = ctx.exp_stat_sn.load(Ordering::SeqCst);
+        let esn = ctx.link.exp_stat_sn.load(Ordering::SeqCst);
         ctx.total_bytes = ctx.payload.as_ref().len();
 
-        let header = ScsiCommandRequestBuilder::new()
+        let mut header = ScsiCommandRequestBuilder::new()
             .lun(ctx.lun.get())
             .initiator_task_tag(ctx.itt)
-            .cmd_sn(cmd_sn)
             .exp_stat_sn(esn)
             .expected_data_transfer_length(ctx.total_bytes as u32)
             .scsi_descriptor_block(&ctx.cdb)
             .write()
             .task_attribute(TaskAttribute::Simple);
 
-        header.header.to_bhs_bytes(&mut ctx.buf)?;
-        let mut pdu =
-            PduRequest::<ScsiCommandRequest>::new_request(ctx.buf, &ctx.conn.cfg);
-
         if imm_len < first_burst {
-            pdu.header_view_mut()?.set_continue_bit();
+            header.header.set_continue_bit();
         }
-        if imm_len > 0 {
-            pdu.append_data(&ctx.payload.as_ref()[0..imm_len])?;
-        }
-
-        if retry {
-            ctx.conn.send(pdu).await?;
+        let immediate = &ctx.payload.as_ref()[..imm_len];
+        let sn = if let Some(sn) = resend_cmd_sn {
+            header.header.cmd_sn.set(sn);
+            ctx.link
+                .conn
+                .send_scsi(&mut header.header, &mut ctx.buf, immediate)
+                .await?;
+            sn
         } else {
-            io.start_scsi(&ctx.conn, pdu).await?;
-        }
+            io.start_scsi(
+                &ctx.link.conn,
+                &ctx.link.cmd_sn,
+                header.header,
+                &mut ctx.buf,
+                immediate,
+            )
+            .await?
+        };
         ctx.sent_bytes = imm_len;
-        Ok(())
+        Ok(sn)
     }
 
     async fn unsolicited(
@@ -285,7 +260,7 @@ async fn send_window(
             .lun(lun)
             .initiator_task_tag(ctx.itt.get())
             .target_transfer_tag(ttt)
-            .exp_stat_sn(ctx.exp_stat_sn.load(Ordering::SeqCst))
+            .exp_stat_sn(ctx.link.exp_stat_sn.load(Ordering::SeqCst))
             .buffer_offset(off as u32)
             .data_sn(data_sn as u32);
 
@@ -323,13 +298,13 @@ impl<B: AsRef<[u8]> + Send + Sync> StateMachine<WriteCtx<'_, B>, WriteStep> for 
         } else {
             0
         };
-        let cmd_sn = Self::send_write_command(ctx, io, first_burst).await?;
+        let cmd_sn = Self::transmit(ctx, io, first_burst, None).await?;
         Self::unsolicited(ctx, io, first_burst).await?;
-        if ctx.conn.erl1() {
+        if ctx.link.conn.erl1() {
             ctx.last_response = Some(
                 recovery::receive(ctx, io, first_burst, cmd_sn)
                     .await
-                    .inspect_err(|error| ctx.conn.transfer_error(error))?,
+                    .inspect_err(|error| ctx.link.conn.transfer_error(error))?,
             );
             return Ok(Transition::Next(WriteStates::Finish(Finish)));
         }
@@ -386,8 +361,8 @@ impl<B: AsRef<[u8]> + Send + Sync> StateMachine<WriteCtx<'_, B>, WriteStep> for 
             Some(response) => response,
             None => {
                 let response = io.recv::<ScsiCommandResponse>().await?;
-                ctx.conn.complete_status(
-                    &ctx.exp_stat_sn,
+                ctx.link.conn.complete_status(
+                    &ctx.link.exp_stat_sn,
                     response.header_view()?.stat_sn.get(),
                 );
                 response
@@ -437,7 +412,7 @@ impl<'ctx, B: AsRef<[u8]> + Send + Sync> StateMachineCtx<WriteCtx<'ctx, B>, Writ
     async fn execute(&mut self, _cancel: &CancellationToken) -> Result<WriteOutcome> {
         debug!("Loop WRITE");
 
-        self.conn.track_status(&self.exp_stat_sn);
+        self.link.conn.track_status(&self.link.exp_stat_sn);
         let initial = self.state.take().context("state must be set WriteCtx")?;
         run(self, initial).await?;
         Ok(WriteOutcome {

@@ -54,3 +54,45 @@ fn concurrent_load_observes_a_valid_generator_state() {
         assert_eq!(generator.load().get(), 0);
     });
 }
+
+#[test]
+fn leased_blocks_never_overlap_across_connections() {
+    loom::model(|| {
+        let root = std::sync::Arc::new(IttGen::new(Itt::new(0).expect("valid start")));
+        let workers = (0..2)
+            .map(|_| {
+                let lease = IttGen::lease(root.clone());
+                thread::spawn(move || {
+                    // Three tags span two blocks of two.
+                    [
+                        lease.fetch_inc().get(),
+                        lease.fetch_inc().get(),
+                        lease.fetch_inc().get(),
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut tags = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("allocation thread panicked"))
+            .collect::<Vec<_>>();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(tags.len(), 6, "tags must be unique across leases");
+    });
+}
+
+#[test]
+fn leased_block_skips_reserved_tag_at_wraparound() {
+    loom::model(|| {
+        let root = std::sync::Arc::new(IttGen::new(
+            Itt::new(u32::MAX - 1).expect("valid start"),
+        ));
+        let lease = IttGen::lease(root.clone());
+        // [MAX-1, MAX) would contain only one tag before RESERVED, so the
+        // block of two restarts at zero.
+        assert_eq!(lease.fetch_inc().get(), 0);
+        assert_eq!(lease.fetch_inc().get(), 1);
+        assert_eq!(root.fetch_inc().get(), 2);
+    });
+}

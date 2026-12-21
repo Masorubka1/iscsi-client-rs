@@ -22,7 +22,7 @@ use crate::models::command::common::{
 pub struct RawTaskAttribute(u8);
 
 impl RawTaskAttribute {
-    const MASK: u8 = 0b0000_0111;
+    const MASK: u8 = ScsiCommandRequestFlags::ATTR_MASK.bits();
 
     /// Returns the raw 3-bit value of the task attribute.
     #[inline]
@@ -39,30 +39,13 @@ impl RawTaskAttribute {
     /// Decodes the raw value into a `TaskAttribute` enum.
     #[inline]
     pub fn decode(&self) -> TaskAttribute {
-        match self.raw() {
-            0 => TaskAttribute::Untagged,
-            1 => TaskAttribute::Simple,
-            2 => TaskAttribute::Ordered,
-            3 => TaskAttribute::HeadOfQueue,
-            4 => TaskAttribute::ACA,
-            r @ 5..=7 => TaskAttribute::Reserved(r),
-            // unreachable due to mask
-            _ => TaskAttribute::Reserved(self.raw()),
-        }
+        self.raw().into()
     }
 
     /// Encodes a `TaskAttribute` enum into the raw value.
     #[inline]
     pub fn encode(&mut self, attr: TaskAttribute) {
-        let v = match attr {
-            TaskAttribute::Untagged => 0,
-            TaskAttribute::Simple => 1,
-            TaskAttribute::Ordered => 2,
-            TaskAttribute::HeadOfQueue => 3,
-            TaskAttribute::ACA => 4,
-            TaskAttribute::Reserved(v) => v & Self::MASK,
-        };
-        self.0 = (self.0 & !Self::MASK) | v;
+        self.0 = (self.0 & !Self::MASK) | u8::from(attr);
     }
 }
 
@@ -89,13 +72,13 @@ pub struct RawScsiCmdReqFlags(u8);
 
 impl RawScsiCmdReqFlags {
     /// Bitmask for the task attribute field.
-    pub const ATTR: u8 = 0x07;
+    pub const ATTR: u8 = ScsiCommandRequestFlags::ATTR_MASK.bits();
     /// Bitmask for the Final flag.
-    pub const FINAL: u8 = 0x80;
+    pub const FINAL: u8 = ScsiCommandRequestFlags::FINAL.bits();
     /// Bitmask for the Read flag.
-    pub const READ: u8 = 0x40;
+    pub const READ: u8 = ScsiCommandRequestFlags::READ.bits();
     /// Bitmask for the Write flag.
-    pub const WRITE: u8 = 0x20;
+    pub const WRITE: u8 = ScsiCommandRequestFlags::WRITE.bits();
 
     /// Returns the raw 8-bit value of the flags.
     #[inline]
@@ -179,9 +162,7 @@ impl TryFrom<RawScsiCmdReqFlags> for ScsiCommandRequestFlags {
 
     #[inline]
     fn try_from(r: RawScsiCmdReqFlags) -> Result<Self> {
-        ScsiCommandRequestFlags::from_bits(r.raw()).ok_or_else(|| {
-            anyhow::anyhow!("invalid ScsiCommandRequestFlags: {:#010b}", r.raw())
-        })
+        Self::try_from(r.raw())
     }
 }
 
@@ -192,15 +173,15 @@ pub struct RawScsiCmdRespFlags(u8);
 
 impl RawScsiCmdRespFlags {
     /// Bitmask for the Final flag.
-    pub const FINAL: u8 = 0b1000_0000;
+    pub const FINAL: u8 = ScsiCommandResponseFlags::FINAL.bits();
     /// Bitmask for the bidirectional read residual overflow flag.
-    pub const O_BIG: u8 = 0b0000_0100;
+    pub const O_BIG: u8 = ScsiCommandResponseFlags::O_BIG.bits();
     /// Bitmask for the bidirectional read residual underflow flag.
-    pub const O_SMALL: u8 = 0b0001_0000;
+    pub const O_SMALL: u8 = ScsiCommandResponseFlags::O_SMALL.bits();
     /// Bitmask for the residual overflow flag.
-    pub const U_BIG: u8 = 0b0000_0010;
+    pub const U_BIG: u8 = ScsiCommandResponseFlags::U_BIG.bits();
     /// Bitmask for the residual underflow flag.
-    pub const U_SMALL: u8 = 0b0000_1000;
+    pub const U_SMALL: u8 = ScsiCommandResponseFlags::U_SMALL.bits();
 
     /// Returns the raw 8-bit value of the flags.
     #[inline]
@@ -316,18 +297,7 @@ impl TryFrom<RawScsiCmdRespFlags> for ScsiCommandResponseFlags {
 
     #[inline]
     fn try_from(r: RawScsiCmdRespFlags) -> Result<Self> {
-        let f = ScsiCommandResponseFlags::from_bits(r.raw()).ok_or_else(|| {
-            anyhow::anyhow!("invalid ScsiCommandResponseFlags: {:#010b}", r.raw())
-        })?;
-        // keep the same validation semantics as before
-        if (f.contains(ScsiCommandResponseFlags::U_BIG)
-            && f.contains(ScsiCommandResponseFlags::O_BIG))
-            || (f.contains(ScsiCommandResponseFlags::U_SMALL)
-                && f.contains(ScsiCommandResponseFlags::O_SMALL))
-        {
-            bail!("protocol error: both Underflow and Overflow bits set");
-        }
-        Ok(f)
+        Self::try_from(r.raw())
     }
 }
 
@@ -353,23 +323,13 @@ impl RawResponseCode {
     /// Decodes the raw value into a `ResponseCode` enum.
     #[inline]
     pub fn decode(&self) -> Result<ResponseCode, UnknownResponseCode> {
-        match self.0 {
-            0x00 => Ok(ResponseCode::CommandCompleted),
-            0x01 => Ok(ResponseCode::TargetFailure),
-            0x80..=0xFF => Ok(ResponseCode::VendorSpecific(self.0)),
-            r @ 0x02..=0x7F => Ok(ResponseCode::Reserved(r)),
-        }
+        ResponseCode::try_from(self.0)
     }
 
     /// Encodes a `ResponseCode` enum into the raw value.
     #[inline]
     pub fn encode(&mut self, rc: ResponseCode) {
-        self.0 = match rc {
-            ResponseCode::CommandCompleted => 0x00,
-            ResponseCode::TargetFailure => 0x01,
-            ResponseCode::VendorSpecific(v) => v,
-            ResponseCode::Reserved(v) => v,
-        };
+        self.0 = u8::from(&rc);
     }
 }
 
@@ -412,31 +372,13 @@ impl RawScsiStatus {
     /// Decodes the raw value into a `ScsiStatus` enum.
     #[inline]
     pub fn decode(&self) -> Result<ScsiStatus, UnknownScsiStatus> {
-        Ok(match self.0 {
-            0x00 => ScsiStatus::Good,
-            0x02 => ScsiStatus::CheckCondition,
-            0x08 => ScsiStatus::Busy,
-            0x18 => ScsiStatus::ReservationConflict,
-            0x28 => ScsiStatus::TaskSetFull,
-            0x30 => ScsiStatus::AcaActive,
-            0x40 => ScsiStatus::TaskAborted,
-            other => ScsiStatus::Other(other),
-        })
+        ScsiStatus::try_from(self.0)
     }
 
     /// Encodes a `ScsiStatus` enum into the raw value.
     #[inline]
     pub fn encode(&mut self, st: ScsiStatus) {
-        self.0 = match st {
-            ScsiStatus::Good => 0x00,
-            ScsiStatus::CheckCondition => 0x02,
-            ScsiStatus::Busy => 0x08,
-            ScsiStatus::ReservationConflict => 0x18,
-            ScsiStatus::TaskSetFull => 0x28,
-            ScsiStatus::AcaActive => 0x30,
-            ScsiStatus::TaskAborted => 0x40,
-            ScsiStatus::Other(v) => v,
-        };
+        self.0 = u8::from(&st);
     }
 }
 
@@ -507,7 +449,7 @@ impl fmt::Debug for RawScsiCmdRespFlags {
 
 impl fmt::Debug for RawResponseCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let decoded = match self.clone().decode() {
+        let decoded = match self.decode() {
             Ok(rc) => format!("{rc:?}"),
             Err(_e) => format!("invalid(0x{:02X})", self.raw()),
         };

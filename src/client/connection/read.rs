@@ -4,20 +4,22 @@
 use std::{fmt::Debug, sync::Arc};
 
 use anyhow::{Result, bail};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use tracing::{debug, warn};
 
-use super::ClientConnection;
+use super::{ClientConnection, recovery::ReceiptLog};
 use crate::{
     client::{
         exchange::PendingRequest,
         pdu_connection::FromBytes,
-        transport::{IncomingPdu, RawPdu},
+        transport::{IncomingPdu, PduReader, RawPdu},
     },
     models::{
         common::{BasicHeaderSegment, HEADER_LEN},
         data_fromat::{PduResponse, ZeroCopyType},
         nop::response::NopInResponse,
+        opcode::Opcode,
+        reject::response::RejectPdu,
     },
 };
 
@@ -26,61 +28,74 @@ impl ClientConnection {
         self.transport.read_buffers.put(data);
     }
 
+    pub(crate) fn recycle_read_segments(&self, segments: &mut Vec<Bytes>) {
+        for segment in segments.drain(..) {
+            self.transport.read_buffers.put_segment(segment);
+        }
+    }
+
     pub(crate) async fn read_response_raw<T: BasicHeaderSegment + Debug>(
         &self,
         pending: &mut PendingRequest,
     ) -> Result<(PduResponse<T>, Bytes)> {
         #[cfg(feature = "profiling-puffin")]
         profiling::function_scope!();
-        let receive = async {
-            if self.recovery.get().is_none()
-                || self.session_ref.get().is_none()
-                || self.stop_writes.is_cancelled()
+        // No race against cancellation is needed: a cancelled connection
+        // shuts its socket down, the read loop fails and poisons the
+        // connection, which closes every response queue.
+        let RawPdu {
+            header,
+            payload,
+            header_verified,
+        } = match self.receive(pending).await {
+            // Report why the connection died rather than the symptom.
+            Err(error)
+                if self.is_poisoned() && !error.is::<crate::client::TaskAborted>() =>
             {
-                return pending.recv().await;
-            }
-            let wait = self.cfg.runtime.timeout_connection / 2;
-            if let Ok(result) = tokio::time::timeout(wait, pending.recv()).await {
-                return result;
-            }
-            if let Err(error) = self.probe_status().await {
-                self.poison(format!("status probe failed: {error}"));
-                return Err(error);
-            }
-            match tokio::time::timeout(
-                self.cfg.runtime.timeout_connection,
-                pending.recv(),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    self.poison("ERL1 response timeout after status probe");
-                    bail!("ERL1 response timeout after status probe")
-                },
-            }
-        };
-        let failure = || {
-            self.failure
-                .get()
-                .map(String::as_str)
-                .unwrap_or("connection cancelled")
-        };
-        let RawPdu { header, payload } = tokio::select! {
-            biased;
-            response = receive => match response {
-                Err(error) if self.is_poisoned() && !error.is::<crate::client::TaskAborted>() => {
-                    bail!("{}", failure())
-                }
-                response => response?,
+                bail!("{}", self.failure_reason())
             },
-            _ = self.cancel.cancelled() => bail!("{}", failure()),
+            response => response?,
         };
 
-        Ok((
-            PduResponse::<T>::from_header_slice(header, &self.cfg),
-            payload,
-        ))
+        let mut pdu = PduResponse::<T>::from_header_slice(header, &self.cfg);
+        if header_verified {
+            pdu.header_digest_consumed();
+        }
+        Ok((pdu, payload))
+    }
+
+    /// Wait for the next reply. On a bound ERL1 connection a long silence
+    /// triggers a NOP-Out status probe, which exposes a lost final status;
+    /// if nothing arrives after the probe either, the connection is poisoned.
+    async fn receive(&self, pending: &mut PendingRequest) -> Result<RawPdu> {
+        let probing = self.recovery.get().is_some()
+            && self.is_bound()
+            && !self.quiesced.load(std::sync::atomic::Ordering::Acquire);
+        if !probing {
+            return pending.recv().await;
+        }
+
+        let timeout = self.cfg.runtime.timeout_connection;
+        if let Ok(result) = tokio::time::timeout(timeout / 2, pending.recv()).await {
+            return result;
+        }
+        if let Err(error) = self.probe_status().await {
+            self.poison(format!("status probe failed: {error}"));
+            return Err(error);
+        }
+        match tokio::time::timeout(timeout, pending.recv()).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.poison("ERL1 response timeout after status probe");
+                bail!("ERL1 response timeout after status probe")
+            },
+        }
+    }
+
+    fn failure_reason(&self) -> &str {
+        self.failure
+            .get()
+            .map_or("connection cancelled", String::as_str)
     }
 
     pub(crate) async fn read_response<
@@ -92,8 +107,11 @@ impl ClientConnection {
         #[cfg(feature = "profiling-puffin")]
         profiling::function_scope!();
         let (mut pdu, data) = self.read_response_raw(pending).await?;
-        if pdu.header_buf[0] == 0x3f {
-            bail!("target rejected PDU, reason {:#04x}", pdu.header_buf[2]);
+        if pdu.opcode()? == Opcode::Reject {
+            bail!(
+                "target rejected PDU, reason {:#04x}",
+                pdu.rebind_pdu::<RejectPdu>()?.header_view()?.reason.raw()
+            );
         }
         if let Err(error) = pdu.parse_owned(data) {
             self.poison(format!("invalid response PDU: {error}"));
@@ -102,19 +120,18 @@ impl ClientConnection {
         Ok(pdu)
     }
 
-    pub(super) async fn read_loop(self: Arc<Self>) -> Result<()> {
+    pub(super) async fn read_loop(self: &Arc<Self>, mut reader: PduReader) -> Result<()> {
         #[cfg(feature = "profiling-puffin")]
         profiling::function_scope!();
-        let mut scratch =
-            BytesMut::with_capacity(self.cfg.login.flow.first_burst_length as usize);
 
+        let mut receipts = ReceiptLog::default();
         loop {
             #[cfg(feature = "profiling-puffin")]
             profiling::finish_frame!();
             self.ensure_active()?;
-            let mut incoming = self.transport.read_pdu(&mut scratch).await?;
+            let mut incoming = reader.read_pdu().await?;
             if self.recovery.get().is_some()
-                && !self.recover_incoming(&mut incoming).await?
+                && !self.recover_incoming(&mut receipts, &mut incoming).await?
             {
                 continue;
             }
@@ -130,8 +147,9 @@ impl ClientConnection {
             }
 
             let result = tokio::select! {
-                _ = self.cancel.cancelled() => bail!("cancelled"),
+                biased;
                 result = self.pending.deliver(itt, pdu) => result,
+                _ = self.cancel.cancelled() => bail!("cancelled"),
             };
             if result.is_ok() {
                 continue;
@@ -139,7 +157,7 @@ impl ClientConnection {
 
             // When not bound to a session (e.g. during SendTargets discovery),
             // silently discard unsolicited PDUs that we cannot route.
-            if self.session_ref.get().is_none() {
+            if !self.is_bound() {
                 debug!("discarding unsolicited PDU itt={} (no pool binding)", itt);
                 continue;
             }
@@ -178,24 +196,18 @@ impl ClientConnection {
             return true;
         }
 
-        let Some(session_ref) = self.session_ref.get().cloned() else {
-            warn!("NOP-In: missing session binding; cannot auto-reply");
-            return false;
-        };
-        let Some(session) = session_ref.session.upgrade() else {
-            warn!("NOP-In: session dropped; cannot auto-reply");
-            return false;
+        let (cid, session) = match self.bound_session() {
+            Ok(binding) => binding,
+            Err(error) => {
+                warn!("NOP-In: {error}; cannot auto-reply");
+                return false;
+            },
         };
 
         tokio::spawn(async move {
-            let result = session.execute_nop_reply(session_ref.cid, pdu).await;
-            if let Err(error) = result {
-                warn!("NOP-In auto-reply failed: {error}");
-            } else {
-                debug!(
-                    "NOP-In auto-replied (TSIH={}, CID={})",
-                    session.tsih, session_ref.cid
-                );
+            match session.execute_nop_reply(cid, pdu).await {
+                Ok(_) => debug!("NOP-In auto-replied (TSIH={}, CID={cid})", session.tsih),
+                Err(error) => warn!("NOP-In auto-reply failed: {error}"),
             }
         });
 
